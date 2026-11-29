@@ -17,6 +17,7 @@
 """
 import ctypes
 import json
+import re
 import threading
 import time
 from pathlib import Path
@@ -211,6 +212,65 @@ class UploadStream:
             except Exception as e:
                 log.debug(f"[上传流] 读文件失败 {path}: {e}")
                 return ""
+
+    def read_file_bytes(self, path, timeout_ms=5000, chunk=16384,
+                        max_bytes=16 * 1024 * 1024):
+        """用 `/System/FileByOffset` 分块读机器人文件(二进制)，返回 bytes。
+
+        应答里 `FileTotalLen` 是文件总长、`FileData` 是本块数据的十六进制串。
+        读取地图读取 `/userdata/run/record.tar.gz` 走这里 —— 不依赖 SSH(用户
+        2026-11-29: 上位机也是走 APOS，不走 SSH)。
+        """
+        if not self.running or not path:
+            return b""
+        out = bytearray()
+        offset = 0
+        total = None
+        chunk = max(256, int(chunk))
+        while total is None or offset < total:
+            if len(out) >= max_bytes:
+                log.info(f"[上传流] 读文件超过上限 {max_bytes}: {path}")
+                break
+            with self._life:
+                if not self.running:
+                    break
+                client, bp = self._api
+                try:
+                    with self._api_lock:
+                        req = bp.Init()
+                        sub = bp.Init()
+                        bp.SetString(sub, b"FilePath", str(path).encode("utf-8"))
+                        bp.SetInt32(sub, b"offset", int(offset))
+                        bp.SetInt32(sub, b"len", int(chunk))
+                        bp.SetObject(req, b"/System/FileByOffset", sub)
+                        resp = bp.Init()
+                    client.AposSdkRead(self._handle, req, resp, int(timeout_ms))
+                    with self._api_lock:
+                        raw = bp.ToString(resp)
+                except Exception as e:
+                    log.debug(f"[上传流] 分块读文件失败 {path}@{offset}: {e}")
+                    break
+            if not raw:
+                break
+            text = raw.decode("utf-8", "replace")
+            # ★ 这个应答不是合法 JSON: FileData 的十六进制串没有引号
+            #   (`"FileData":1F8B08...`)，只能用正则抠字段(实测 2026-11-29)。
+            mt = re.search(r'"FileTotalLen"\s*:\s*(\d+)', text)
+            md = re.search(r'"FileData"\s*:?\s*"?([0-9A-Fa-f]+)"?', text)
+            if not md:
+                break
+            total = int(mt.group(1)) if mt else 0
+            try:
+                data = bytes.fromhex(md.group(1))
+            except ValueError:
+                break
+            if not data:
+                break
+            out.extend(data)
+            offset += len(data)
+            if total <= 0:
+                break
+        return bytes(out)
 
     def send_event(self, event_id):
         """在推流句柄上发 APOS 事件（基站版本刷新等）。返回 SDK 返回值。"""

@@ -9,10 +9,16 @@
 """
 import json
 import struct
+import threading
 
 from core.logger import get_logger
 
 log = get_logger()
+
+#: 同一时刻只允许一条 SSH 地图读取。并发会话会把机器人 dropbear 卡死:
+#: 实测残留 4 条客户端会话后, 新连接不再回 banner(APOS 仍正常), 关掉客户端
+#: 几秒后立刻恢复(2026-11-29)。
+_FETCH_LOCK = threading.Lock()
 
 UNKNOWN = 127
 SEG_UNKNOWN = 255
@@ -24,14 +30,14 @@ def _extract_to(ssh, remote_dir):
     dst = "/tmp/autotest_map_view"
     cmd = ("rm -rf %s && mkdir -p %s && "
            "tar -xzf %s/record.tar.gz -C %s" % (dst, dst, remote_dir, dst))
-    _i, out, err = ssh.exec_command(cmd, timeout=20)
+    _i, out, err = ssh.exec_command(cmd, timeout=10)
     out.read()
     err.read()
     return dst
 
 
 def _read(ssh, path):
-    _i, out, _e = ssh.exec_command("cat %s" % path, timeout=20)
+    _i, out, _e = ssh.exec_command("cat %s" % path, timeout=10)
     return out.read()
 
 
@@ -95,18 +101,94 @@ def _connect(ip, timeout):
                       timeout=timeout, banner_timeout=timeout,
                       auth_timeout=timeout, look_for_keys=False,
                       allow_agent=False)
+            try:
+                c.get_transport().set_keepalive(10)
+            except Exception:
+                pass
             return c, None
         except Exception as e:
             last = e
     return None, last
 
 
-def fetch_map(ip, timeout=8.0, attempts=2):
-    """SSH 读取机器人当前地图; 失败抛异常。
+def parse_map_tar(raw_tar):
+    """record.tar.gz 字节 → 地图 dict（与 SSH 读取走同一套解析）。
 
-    ★ 机器人负载高时 dropbear 偶尔直接断开握手(Error reading SSH protocol
-      banner), 与密码无关 —— 隔 1 秒重连一次基本都能成功(实测 10.21)。
+    机器人把地图文件打包在 `/userdata/run/record.tar.gz`；APOS 的
+    `/System/FileByOffset` 可以分块把整个包读出来（上位机也是走 APOS，
+    不连 SSH —— 用户 2026-11-29 实测）。
     """
+    import io
+    import tarfile
+
+    wanted = ("map_record.map", "map_record.json", "area_info.json",
+              "map.segmentmap", "charger_pose.json")
+    members = {}
+    with tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r:gz") as tf:
+        for m in tf.getmembers():
+            if not m.isfile():
+                continue
+            base = m.name.rsplit("/", 1)[-1]
+            if base in wanted:
+                f = tf.extractfile(m)
+                if f is not None:
+                    members[base] = f.read()
+    raw_map = members.get("map_record.map", b"")
+    raw_meta = members.get("map_record.json", b"")
+    if not raw_map or not raw_meta:
+        raise RuntimeError("机器人地图文件不完整(record.tar.gz 里缺文件)")
+    return parse_map_files(raw_map, raw_meta,
+                           members.get("area_info.json", b""),
+                           members.get("map.segmentmap", b""),
+                           members.get("charger_pose.json", b""))
+
+
+#: 机器人地图包路径（record/ 目录并不存在，地图只在 tar.gz 里）
+MAP_TAR_PATH = "/userdata/run/record.tar.gz"
+
+
+def _fetch_map_apos(ip, timeout):
+    """优先用 APOS 分块读地图包：和上位机同一条通道，不需要 SSH。"""
+    from core.apos.stream import UploadStream
+
+    st = UploadStream()
+    try:
+        if not st.start(str(ip), ["/CleanTask/CleanAppStatus"]):
+            raise RuntimeError("APOS 连接失败")
+        raw = st.read_file_bytes(
+            MAP_TAR_PATH, timeout_ms=int(max(3.0, float(timeout)) * 1000))
+        if not raw:
+            raise RuntimeError("APOS 读不到 %s" % MAP_TAR_PATH)
+        return parse_map_tar(raw)
+    finally:
+        try:
+            st.stop()
+        except Exception:
+            pass
+
+
+def fetch_map(ip, timeout=8.0, attempts=2):
+    """读取机器人当前地图; 失败抛异常。
+
+    ★ 地图可能变化, **不允许退回上次缓存**(用户 2026-11-29): 读不到就直接报错,
+      让用户处理连接, 而不是拿旧地图选区域。
+    ★ 优先 APOS 分块读 `/userdata/run/record.tar.gz`（不建 SSH 会话）；
+      APOS 不可用时再退回 SSH 读同样的包。
+    ★ 串行化: 预取和点击可能同时来, 并发读取会把机器人卡死(见 _FETCH_LOCK)。
+    """
+    if not _FETCH_LOCK.acquire(timeout=1.0):
+        raise RuntimeError("地图正在读取中，请稍后重试")
+    try:
+        try:
+            return _fetch_map_apos(ip, timeout)
+        except Exception as e:
+            log.info("[地图] APOS 读取失败，回退 SSH: %s" % e)
+        return _fetch_map_ssh(ip, timeout, attempts)
+    finally:
+        _FETCH_LOCK.release()
+
+
+def _fetch_map_ssh(ip, timeout, attempts):
     import time
 
     ssh = None
@@ -117,8 +199,10 @@ def fetch_map(ip, timeout=8.0, attempts=2):
             break
         time.sleep(1.0)
     if ssh is None:
-        raise RuntimeError("SSH 连接失败: %s" % (
-            last.__class__.__name__ if last is not None else "unknown"))
+        raise RuntimeError(
+            "机器人 SSH(22 端口) 连接失败: %s。APOS 连接正常也不代表能读地图"
+            "文件 —— 请确认机器人 22 端口可连，或重启机器人后再试"
+            % (last.__class__.__name__ if last is not None else "unknown"))
     try:
         remote = _extract_to(ssh, "/userdata/run")
         base = remote + "/record"
@@ -128,8 +212,22 @@ def fetch_map(ip, timeout=8.0, attempts=2):
         raw_seg = _read(ssh, base + "/map.segmentmap")
         raw_charger = _read(ssh, base + "/charger_pose.json")
         if not raw_map or not raw_meta:
-            raise RuntimeError("机器人地图文件不完整")
+            raise RuntimeError("机器人地图文件不完整(record.tar.gz 里缺文件)")
         return parse_map_files(raw_map, raw_meta, raw_area, raw_seg,
                                raw_charger)
     finally:
-        ssh.close()
+        # 彻底断开: 只 close() 时, 机器人负载高会把半关连接挂着, 攒够几条后
+        # dropbear 就不再接受新连接(实测 2026-11-29)
+        try:
+            tr = ssh.get_transport()
+            if tr is not None:
+                tr.close()
+                sock = getattr(tr, "sock", None)
+                if sock is not None:
+                    sock.close()
+        except Exception:
+            pass
+        try:
+            ssh.close()
+        except Exception:
+            pass

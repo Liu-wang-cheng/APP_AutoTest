@@ -1,12 +1,14 @@
 # -*- coding: utf-8 -*-
 """机器人地图解析(纯函数, 不连设备)。"""
+import io
 import json
 import struct
+import tarfile
 
 import lz4.block
 import pytest
 
-from core.apos.map_data import parse_map_files
+from core.apos.map_data import parse_map_files, parse_map_tar
 from gui.map_picker import room_at
 
 META = {"width": 4, "height": 3, "resolution": 0.05,
@@ -26,6 +28,58 @@ def _segment(data, w=4, h=3, res=0.05, x_min=0.0, y_min=0.0):
                                                       x_min, y_min)
     head += b"\x00" * 12          # 实测数据从 36 字节开始, 其余头部保留
     return head + lz4.block.compress(bytes(data), store_size=False)
+
+
+def test_parse_map_tar_reads_record_bundle():
+    """APOS 读回的 record.tar.gz 字节可以直接解析(与 SSH 同一套文件)。"""
+    seg = [1, 1, 0, 255, 1, 1, 0, 255, 2, 2, 0, 255]
+    files = {
+        "map_record.map": bytes([127] * 12),
+        "map_record.json": json.dumps(META).encode(),
+        "map.segmentmap": _segment(seg),
+        "area_info.json": json.dumps({"areaValue": []}).encode(),
+        "charger_pose.json": json.dumps(
+            {"charger_pose": [-0.75, -0.06]}).encode(),
+    }
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for name, data in files.items():
+            info = tarfile.TarInfo("./" + name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    data = parse_map_tar(buf.getvalue())
+    assert (data["width"], data["height"]) == (4, 3)
+    assert data["segment"] == bytes(seg)
+    assert data["areas"] == {"areaValue": []}
+    assert data["charger_pose"] == [-0.75, -0.06]
+
+
+def test_fetch_map_prefers_apos_and_falls_back_to_ssh(monkeypatch):
+    """地图优先走 APOS 分块读; APOS 不可用才回退 SSH(用户 2026-11-29)。"""
+    import core.apos.map_data as md
+
+    calls = []
+
+    def apos(ip, timeout):
+        calls.append("apos")
+        return {"via": "apos"}
+
+    def ssh(ip, timeout, attempts):
+        calls.append("ssh")
+        return {"via": "ssh"}
+
+    monkeypatch.setattr(md, "_fetch_map_apos", apos)
+    monkeypatch.setattr(md, "_fetch_map_ssh", ssh)
+    assert md.fetch_map("1.2.3.4") == {"via": "apos"}
+    assert calls == ["apos"]
+
+    def apos_fail(ip, timeout):
+        raise RuntimeError("no apos")
+
+    monkeypatch.setattr(md, "_fetch_map_apos", apos_fail)
+    calls.clear()
+    assert md.fetch_map("1.2.3.4") == {"via": "ssh"}
+    assert calls == ["ssh"]
 
 
 def test_parse_map_files_reads_grid_rooms_and_areas():
@@ -112,7 +166,7 @@ def test_loop_page_prefetches_map_after_connect(qapp, monkeypatch):
         connect_finished = Signal(bool, str, str)
 
     monkeypatch.setattr(area_cell, "fetch_map",
-                        lambda ip: {"ip": ip, "loaded": True})
+                        lambda ip, **kw: {"ip": ip, "loaded": True})
     dev = Dev()
     p = L.LoopCleanPage(device=dev)
     dev.connect_finished.emit(True, "192.168.10.9", "")

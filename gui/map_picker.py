@@ -254,6 +254,46 @@ class ChargerItem(QGraphicsEllipseItem):
         painter.drawPath(path)
 
 
+class PointPin(QGraphicsItem):
+    """定点标记: 地图针图标, 针尖即坐标点(用户 2026-11-29 要求)。"""
+
+    R = 7.0          # 针头半径
+    H = 17.0         # 针尖到针头圆心的距离
+
+    def __init__(self, x, y):
+        super().__init__()
+        self._x = float(x)
+        self._y = float(y)
+        self.setZValue(35)
+
+    def _head(self):
+        return QPointF(self._x, self._y - self.H)
+
+    def boundingRect(self):
+        r = self.R
+        return QRectF(self._x - r - 4, self._y - self.H - r - 4,
+                      2 * r + 8, self.H + 2 * r + 8)
+
+    def paint(self, painter, option, widget=None):
+        painter.setRenderHint(QPainter.Antialiasing)
+        c = self._head()
+        r = self.R
+        path = QPainterPath()
+        path.addEllipse(c, r, r)
+        tri = QPainterPath()
+        tri.moveTo(self._x, self._y)
+        tri.lineTo(c.x() - r * 0.60, c.y() + r * 0.60)
+        tri.lineTo(c.x() + r * 0.60, c.y() + r * 0.60)
+        tri.closeSubpath()
+        path = path.united(tri)
+        painter.setPen(QPen(QColor("#ffffff"), 1.8))
+        painter.setBrush(QColor("#e11d48"))
+        painter.drawPath(path)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor("#ffffff"))
+        painter.drawEllipse(c, r * 0.38, r * 0.38)
+
+
 class MapSelectorDialog(QDialog):
     SCALE = 1                     # 场景像素/地图格(1 格=5cm); 弹窗再按地图大小自适应
 
@@ -300,9 +340,9 @@ class MapSelectorDialog(QDialog):
         bar = QHBoxLayout()
         bar.addWidget(QLabel("模式"))
         self.mode_combo = NoWheelComboBox()
-        self.mode_combo.addItem("选择房间（选区/分区）", "rooms")
-        self.mode_combo.addItem("画矩形区域（划区）", "zones")
-        self.mode_combo.addItem("点选位置（定点）", "point")
+        self.mode_combo.addItem("选区清扫", "rooms")
+        self.mode_combo.addItem("划区清扫", "zones")
+        self.mode_combo.addItem("定点清扫", "point")
         self.mode_combo.setCurrentIndex(
             self.mode_combo.findData(self.mode))
         self.mode_combo.currentIndexChanged.connect(self._mode_changed)
@@ -311,7 +351,7 @@ class MapSelectorDialog(QDialog):
             self.mode_combo.setEnabled(False)
             self.mode_combo.setVisible(False)
             bar.addWidget(QLabel("模式：%s" % {
-                "rooms": "选区/分区", "zones": "划区清扫",
+                "rooms": "选区清扫", "zones": "划区清扫",
                 "point": "定点清扫"}.get(self.mode, self.mode)))
         else:
             bar.addWidget(self.mode_combo)
@@ -431,25 +471,11 @@ class MapSelectorDialog(QDialog):
         self._update_info()
 
     def _draw_point(self):
-        """定点位置: 绿色十字 + 「定点」标注。"""
+        """定点位置: 地图针图标(尖端就是坐标点)。"""
         if not self.point:
             return
         p = self._mm_to_scene(self.point[0], self.point[1])
-        pen = QPen(QColor("#16a34a"), 2)
-        for rect in (QRectF(p.x() - 10, p.y() - 1, 20, 2),
-                     QRectF(p.x() - 1, p.y() - 10, 2, 20)):
-            it = QGraphicsRectItem(rect)
-            it.setPen(pen)
-            it.setZValue(25)
-            self.scene.addItem(it)
-        dot = QGraphicsEllipseItem(p.x() - 3, p.y() - 3, 6, 6)
-        dot.setBrush(QColor("#16a34a"))
-        dot.setPen(QPen(Qt.NoPen))
-        dot.setZValue(26)
-        self.scene.addItem(dot)
-        label = MapLabel("定点")
-        label.setPos(p.x(), p.y() - 18)
-        self.scene.addItem(label)
+        self.scene.addItem(PointPin(p.x(), p.y()))
 
     def _meta(self):
         """场景使用的栅格元数据(有房间分割图就用它, 否则用占用栅格)。"""

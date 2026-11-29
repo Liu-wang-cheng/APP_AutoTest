@@ -3573,8 +3573,10 @@ def test_loop_clean_page_restores_combos_and_thresholds(qapp, tmp_path):
     st2 = QSettings(ini, QSettings.IniFormat)
     p2 = LoopCleanPage(settings=st2)
     assert p2.table.rowCount() == 3
-    assert p2._row_values(0) == (True, "total", "sweepOnly", 3, 0, "")
-    assert p2._row_values(2) == (True, "total", "sweepMop", 5, 4, "")
+    assert p2._row_values(0) == (True, "total", "sweepOnly", 3, 0,
+                                "全图清扫")
+    assert p2._row_values(2) == (True, "total", "sweepMop", 5, 4,
+                                "全图清扫")
     assert p2.low_spin.value() == 40
     assert p2.target_spin.value() == 25
     assert p2.rounds_spin.value() == 7

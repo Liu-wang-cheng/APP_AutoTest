@@ -429,7 +429,7 @@ class ParamService:
             return False
 
     def start_segment_clean(self, segment_ids):
-        """选区/分区清扫(机器人自带房间分段 autoAreaValue)。
+        """选区清扫(机器人自带房间分段 autoAreaValue)。
 
         参数取自机器人共享内存里 APP 真实下发的 `start_segment_clean`：
           {"areaFillType":"FILL_TYPE_AUTO","areaMask":"AREA_MASK_NORMAL",

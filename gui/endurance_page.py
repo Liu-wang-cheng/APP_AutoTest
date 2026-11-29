@@ -304,8 +304,8 @@ class EndurancePage(MapCacheMixin, QWidget):
         root.addLayout(bottom)
 
     # ── 组合表 ──
-    CLEAN_TYPES = (("全局清扫", "total"), ("定点清扫(指定点)", "point"),
-                   ("选区/分区", "rooms"), ("划区清扫", "zones"))
+    CLEAN_TYPES = (("全局清扫", "total"), ("定点清扫", "point"),
+                   ("选区清扫", "rooms"), ("划区清扫", "zones"))
 
     def _restore_defaults(self):
         self.table.setRowCount(0)
@@ -352,7 +352,7 @@ class EndurancePage(MapCacheMixin, QWidget):
 
         area_edit = QLineEdit(rooms_text(area_ids))
         area_edit.setPlaceholderText("如 1,2")
-        area_edit.setToolTip("选区/分区清扫时必填：房间 ID，逗号分隔")
+        area_edit.setToolTip("选区清扫时必填：房间 ID，逗号分隔")
         zone_list = parse_zones(zones)
         area_edit.setProperty("zones", zone_list)
         area_edit.setProperty("rooms_text", rooms_text(area_ids))
@@ -377,9 +377,9 @@ class EndurancePage(MapCacheMixin, QWidget):
                   t=type_combo, a=area_edit, cell=area_cell):
             w.setEnabled(c.currentData() != "sweepOnly")
             ctype = t.currentData()
-            a.setEnabled(ctype in ("rooms", "zones", "point"))
+            a.setEnabled(True)
             cell.pick_btn.setEnabled(ctype in ("rooms", "zones", "point"))
-            a.setReadOnly(ctype in ("zones", "point"))
+            a.setReadOnly(ctype != "rooms")
             if ctype == "zones":
                 a.setPlaceholderText("点「选择清扫区域」画区域")
                 show_zones(a, a.property("zones") or [])
@@ -389,6 +389,8 @@ class EndurancePage(MapCacheMixin, QWidget):
             elif ctype == "rooms":
                 a.setPlaceholderText("如 1,2")
                 a.setText(a.property("rooms_text") or "")
+            else:
+                a.setText("全图清扫")        # 全局清扫: 区域固定是全图
         mode_combo.currentIndexChanged.connect(_sync)
         type_combo.currentIndexChanged.connect(_sync)
         _sync()
@@ -397,9 +399,13 @@ class EndurancePage(MapCacheMixin, QWidget):
 
     @staticmethod
     def _level_combo(items, current):
-        """档位下拉框（只允许从下拉选择，不支持手动输入）。"""
+        """档位下拉框（只允许从下拉选择，不支持手动输入）。
+
+        ★ 不要设 setMinimumWidth: 列宽是 90px, 控件最小宽度大于列宽时
+          QTableWidget 的单元格控件会溢出到下一列 —— 用户看到「水量和吸力
+          挡位重叠」(2026-11-29)。与循环清扫页保持一致。
+        """
         combo = NoWheelComboBox()
-        combo.setMinimumWidth(105)
         for label, value in items:
             combo.addItem(label, value)
         idx = combo.findData(int(current))
@@ -597,6 +603,14 @@ class EndurancePage(MapCacheMixin, QWidget):
             return
         QApplication.setOverrideCursor(Qt.WaitCursor)
         data = self._wait_cached_map(ip)
+        if (data is None and self._map_thread is not None
+                and self._map_thread.isRunning()):
+            # 预取还在跑: 不能再开一条读取(并发读取会把机器人卡死)
+            QApplication.restoreOverrideCursor()
+            QMessageBox.information(
+                self, "地图读取中",
+                "正在读取机器人地图，请稍候再点一次。")
+            return
         try:
             if data is None:
                 data = fetch_map(ip, timeout=5.0, attempts=1)
@@ -605,7 +619,9 @@ class EndurancePage(MapCacheMixin, QWidget):
             QApplication.restoreOverrideCursor()
             QMessageBox.warning(
                 self, "读取地图失败",
-                "无法读取机器人地图：%s\n\n请确认机器人在线且地图已保存。" % e)
+                "无法读取机器人地图：%s\n\n地图优先走 APOS 读取，失败时会"
+                "回退 SSH(22 端口)；两条通道都读不到时请确认 APOS 连接正常、"
+                "机器人 22 端口可连，或重启机器人后再试。" % e)
             return
         QApplication.restoreOverrideCursor()
         edit = cell.edit
@@ -674,8 +690,8 @@ class EndurancePage(MapCacheMixin, QWidget):
         for combo in combos:
             if combo[3] == "rooms" and not parse_area_ids(combo[4]):
                 QMessageBox.warning(
-                    self, "选区/分区缺少房间ID",
-                    "清扫类型为「选区/分区」的组合请先点该行「选择清扫区域」"
+                    self, "选区清扫缺少房间ID",
+                    "清扫类型为「选区清扫」的组合请先点该行「选择清扫区域」"
                     "选择房间。")
                 return
             if combo[3] == "zones" and not parse_zones(combo[4]):
@@ -687,7 +703,7 @@ class EndurancePage(MapCacheMixin, QWidget):
             if combo[3] == "point" and not parse_point(combo[4]):
                 QMessageBox.warning(
                     self, "定点清扫缺少位置",
-                    "清扫类型为「定点清扫(指定点)」的组合请先点该行"
+                    "清扫类型为「定点清扫」的组合请先点该行"
                     "「选择清扫区域」在地图上点选位置。")
                 return
         if self.device is not None and not getattr(self.device, "connected",

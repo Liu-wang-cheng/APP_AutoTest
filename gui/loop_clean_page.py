@@ -278,8 +278,8 @@ class LoopCleanPage(MapCacheMixin, QWidget):
     # ── 组合表 ──
     #: 循环清扫默认组合：仅扫1档 + 扫拖1档(水量1)，默认不勾选
     LOOP_DEFAULT_COMBOS = (("sweepOnly", 1, 0), ("sweepMop", 1, 1))
-    CLEAN_TYPES = (("全局清扫", "total"), ("定点清扫(指定点)", "point"),
-                   ("选区/分区", "rooms"), ("划区清扫", "zones"))
+    CLEAN_TYPES = (("全局清扫", "total"), ("定点清扫", "point"),
+                   ("选区清扫", "rooms"), ("划区清扫", "zones"))
 
     def _restore_defaults(self):
         self.table.setRowCount(0)
@@ -325,7 +325,7 @@ class LoopCleanPage(MapCacheMixin, QWidget):
         self.table.setCellWidget(r, 4, water_combo)
         area_edit = QLineEdit(_rooms_text(area_ids))
         area_edit.setPlaceholderText("如 1,2")
-        area_edit.setToolTip("选区/分区清扫时必填：房间 ID，逗号分隔")
+        area_edit.setToolTip("选区清扫时必填：房间 ID，逗号分隔")
         zone_list = parse_zones(zones)
         area_edit.setProperty("zones", zone_list)
         area_edit.setProperty("rooms_text", _rooms_text(area_ids))
@@ -350,10 +350,10 @@ class LoopCleanPage(MapCacheMixin, QWidget):
                   t=type_combo, a=area_edit, cell=area_cell):
             w.setEnabled(c.currentData() != "sweepOnly")
             ctype = t.currentData()
-            a.setEnabled(ctype in ("rooms", "zones", "point"))
+            a.setEnabled(True)
             cell.pick_btn.setEnabled(ctype in ("rooms", "zones", "point"))
-            # 划区/定点由地图选择生成，不允许手改文字
-            a.setReadOnly(ctype in ("zones", "point"))
+            # 只有选区可以手输房间 ID；其它类型只做展示
+            a.setReadOnly(ctype != "rooms")
             if ctype == "zones":
                 a.setPlaceholderText("点「选择清扫区域」画区域")
                 _show_zones(a, a.property("zones") or [])
@@ -364,6 +364,8 @@ class LoopCleanPage(MapCacheMixin, QWidget):
             elif ctype == "rooms":
                 a.setPlaceholderText("如 1,2")
                 a.setText(a.property("rooms_text") or "")
+            else:
+                a.setText("全图清扫")        # 全局清扫: 区域固定是全图
         mode_combo.currentIndexChanged.connect(_sync)
         type_combo.currentIndexChanged.connect(_sync)
         _sync()
@@ -458,7 +460,7 @@ class LoopCleanPage(MapCacheMixin, QWidget):
     def _pick_area(self, cell):
         """「选择清扫区域」：按该行清扫类型打开地图并回填(用户 2026-11-28)。
 
-        选区/分区 → 只能点房间；划区 → 只能画矩形；定点 → 只能点一个位置。
+        选区清扫 → 只能点房间；划区清扫 → 只能画矩形；定点清扫 → 只能点一个位置。
         """
         row = self._row_for_cell(cell)
         if row < 0:
@@ -473,8 +475,16 @@ class LoopCleanPage(MapCacheMixin, QWidget):
                                 "请先在右上角选择扫地机 IP。")
             return
         QApplication.setOverrideCursor(Qt.WaitCursor)
-        # 连接后已经在后台预取: 稍等它完成, 避免再开一条 SSH
+        # 连接后已经在后台预取: 稍等它完成, 避免重复读取
         data = self._wait_cached_map(ip)
+        if (data is None and self._map_thread is not None
+                and self._map_thread.isRunning()):
+            # 预取还在跑: 不能再开一条读取(并发读取会把机器人卡死)
+            QApplication.restoreOverrideCursor()
+            QMessageBox.information(
+                self, "地图读取中",
+                "正在读取机器人地图，请稍候再点一次。")
+            return
         try:
             if data is None:
                 # 兜底: 用短超时, 别让界面在这里卡几十秒
@@ -484,7 +494,9 @@ class LoopCleanPage(MapCacheMixin, QWidget):
             QApplication.restoreOverrideCursor()
             QMessageBox.warning(
                 self, "读取地图失败",
-                "无法读取机器人地图：%s\n\n请确认机器人在线且地图已保存。" % e)
+                "无法读取机器人地图：%s\n\n地图优先走 APOS 读取，失败时会"
+                "回退 SSH(22 端口)；两条通道都读不到时请确认 APOS 连接正常、"
+                "机器人 22 端口可连，或重启机器人后再试。" % e)
             return
         QApplication.restoreOverrideCursor()
         edit = cell.edit
@@ -666,8 +678,8 @@ class LoopCleanPage(MapCacheMixin, QWidget):
         for combo in combos:
             if combo[3] == "rooms" and not parse_area_ids(combo[4]):
                 QMessageBox.warning(
-                    self, "选区/分区缺少房间ID",
-                    "清扫类型为「选区/分区」的组合必须填写房间 ID（如 1,2）。")
+                    self, "选区清扫缺少房间ID",
+                    "清扫类型为「选区清扫」的组合必须填写房间 ID（如 1,2）。")
                 return
             if combo[3] == "zones" and not parse_zones(combo[4]):
                 QMessageBox.warning(
@@ -678,7 +690,7 @@ class LoopCleanPage(MapCacheMixin, QWidget):
             if combo[3] == "point" and not parse_point(combo[4]):
                 QMessageBox.warning(
                     self, "定点清扫缺少位置",
-                    "清扫类型为「定点清扫(指定点)」的组合请先点该行的"
+                    "清扫类型为「定点清扫」的组合请先点该行的"
                     "「选择清扫区域」在地图上点选位置。")
                 return
         if self.device is not None and not getattr(self.device, "connected",
