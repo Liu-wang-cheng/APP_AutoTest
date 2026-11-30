@@ -1093,3 +1093,83 @@ def prompt_ready_update(win, version):
     if picked == "立即重启":
         apply_update_and_restart(win)
     return True
+
+
+# ── OTA 更新弹窗去重(用户 2026-11-30: 弹窗只能有一个, 不能重复弹) ──
+
+def _update_settings():
+    """QSettings 从 gui.main_window 取 —— 测试会把那里的 QSettings 换成内存替身。"""
+    from gui import main_window as mw
+    return mw.QSettings("vacuum_test", "case_studio")
+
+
+def dismissed_update_version():
+    """用户点过「稍后」的版本(持久化, 重启后仍生效)。"""
+    try:
+        return str(_update_settings().value("update/dismissed_version", "") or "")
+    except Exception:
+        return ""
+
+
+def remember_update_dismissed(version):
+    try:
+        st = _update_settings()
+        st.setValue("update/dismissed_version", str(version))
+        st.sync()
+    except Exception as e:
+        log.debug(f"[更新] 保存稍后版本失败(忽略): {e}")
+
+
+def prompt_update(win, result, manual):
+    """检查到新版本后的弹窗: 去重 + 展示。返回 True = 已处理。
+
+    规则(用户 2026-11-30):
+      · 同一版本的自动检查只弹一次 —— 用户点过「稍后」的版本记录下来,
+        重启后也不再自动弹(强制更新除外);
+      · 手动检查是用户的明确动作, 照常回应;
+      · 更新弹窗没关时不叠第二个, 迟到的检查结果直接忽略。
+    """
+    from core.version import __version__
+    info = result.info
+    version = str(getattr(info, "version", "") or "")
+    # 下载好但点了「稍后」: 同一提示在自动检查里只出现一次
+    if (not manual and version
+            and version == getattr(win, "_ready_prompted_version", "")):
+        log.info(f"[更新] v{version} 更新包已就绪，本次自动检查不再重复提示")
+        return True
+    win._update_prompt_open = True
+    try:
+        handled = prompt_ready_update(win, info.version)
+    finally:
+        win._update_prompt_open = False
+    if handled:
+        win._ready_prompted_version = version
+        return True
+    # 用户点过「稍后」的版本: 自动检查不再重复弹窗(强制更新除外)
+    if (not manual and not result.force and version
+            and version == dismissed_update_version()):
+        log.info(f"[更新] v{version} 已提示过并选择稍后，自动检查不再弹窗")
+        return True
+    notes = (info.release_notes or "").strip()
+    if len(notes) > 600:
+        notes = notes[:600] + "…"
+    head = f"发现新版本 v{info.version}"
+    if result.force:
+        head += "（需更新）"
+    body = f"当前版本：v{__version__}\n最新版本：v{info.version}"
+    if info.release_date:
+        body += f"（{info.release_date}）"
+    if notes:
+        body += f"\n\n更新内容\n{notes}"
+    buttons = ["立即更新"] if result.force else ["立即更新", "稍后再说"]
+    win._update_prompt_open = True
+    try:
+        picked = win._update_message(head, body, buttons=buttons, default=0)
+    finally:
+        win._update_prompt_open = False
+    if picked == "立即更新":
+        win._start_update_download(result)
+    elif version and not result.force:
+        # 「稍后再说」/直接关窗都算放弃本次提示: 记住版本, 不再重复打扰
+        remember_update_dismissed(version)
+    return True

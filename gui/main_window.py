@@ -132,6 +132,12 @@ class MainWindow(CaseFileMixin, QMainWindow):
             hours = float(updater.CHECK_INTERVAL_HOURS)
         self._update_thread = None
         self._update_manual = False      # 本次检查是用户手动点的?(手动必须有反馈)
+        # ★ OTA 弹窗去重(用户 2026-11-30: 弹窗只能有一个、不能重复弹):
+        #   · _update_prompt_open —— 弹窗没关时又收到检查结果, 不再叠第二个;
+        #   · _ready_prompted_version —— "更新包已下载"自动提示过的版本;
+        #   · 用户点过「稍后」的版本存进 QSettings, 重启后也不再为同一版本自动弹窗。
+        self._update_prompt_open = False
+        self._ready_prompted_version = ""
         self._update_timer = QTimer(self)
         self._update_timer.setInterval(max(1, int(hours * 3600 * 1000)))
         self._update_timer.timeout.connect(self._check_update_now)
@@ -244,6 +250,11 @@ class MainWindow(CaseFileMixin, QMainWindow):
             # 否则会把 _set_locked 刚置的灰又点亮
             self.update_btn.setEnabled(not getattr(self, "_locked", False))
         log.info(f"[更新] {result.message}")
+        # ★ 弹窗只能有一个: 上一个更新弹窗还没关时, 迟到的检查结果直接忽略
+        #   (包括手动检查的"已是最新/失败"反馈 —— 不能叠在已有更新弹窗上)
+        if getattr(self, "_update_prompt_open", False):
+            log.info("[更新] 已有更新弹窗打开，忽略本次结果，不叠加提示")
+            return
 
         if result.status != "has_update":
             if manual:
@@ -268,25 +279,9 @@ class MainWindow(CaseFileMixin, QMainWindow):
                 self._set_status("就绪", self.status_label)
             return
 
-        info = result.info
-        # ★ 已下载好、点过「稍后」的更新包不要重复下载(用户 2026-11-27)
-        if prompt_ready_update(self, info.version):
-            return
-        notes = (info.release_notes or "").strip()
-        if len(notes) > 600:
-            notes = notes[:600] + "…"
-        head = f"发现新版本 v{info.version}"
-        if result.force:
-            head += "（需更新）"
-        body = f"当前版本：v{APP_VERSION}\n最新版本：v{info.version}"
-        if info.release_date:
-            body += f"（{info.release_date}）"
-        if notes:
-            body += f"\n\n更新内容\n{notes}"
-        buttons = ["立即更新"] if result.force else ["立即更新", "稍后再说"]
-        picked = self._update_message(head, body, buttons=buttons, default=0)
-        if picked == "立即更新":
-            self._start_update_download(result)
+        # ★ 弹窗去重/展示的细节在 gui/dialogs.prompt_update(控制主窗口行数):
+        #   同一版本自动检查只弹一次、稍后记录持久化、弹窗未关时不叠窗。
+        prompt_update(self, result, manual)
 
     def _start_update_download(self, result):
         """后台下载更新包(下载中再次触发直接忽略)"""
@@ -328,18 +323,30 @@ class MainWindow(CaseFileMixin, QMainWindow):
         if err:
             self._update_ready_version = ""
             self._set_status("更新失败", self.status_label)
-            self._update_message(
-                "更新没有成功",
-                f"{err}\n\n程序仍是可用的，联网正常时再试一次即可。", kind="error")
+            self._update_prompt_open = True
+            try:
+                self._update_message(
+                    "更新没有成功",
+                    f"{err}\n\n程序仍是可用的，联网正常时再试一次即可。",
+                    kind="error")
+            finally:
+                self._update_prompt_open = False
             return
         self._update_bat_path = bat_path
         self._update_ready_version = getattr(self, "_update_target_version", "")
-        picked = self._update_message(
-            "更新已就绪",
-            "新版本下载完成并通过校验。\n\n"
-            "点「立即重启」后程序会关闭、自动完成替换并重新启动"
-            "（你的配置、用例、模板都不会动）。",
-            buttons=["立即重启", "稍后"], default=0)
+        # ★ 这里就是"更新包已下载"的第一次提示; 记下来, 免得后续自动检查
+        #   再弹一次同样的窗(用户 2026-11-30: OTA 弹窗只能有一个)。
+        self._ready_prompted_version = self._update_ready_version
+        self._update_prompt_open = True
+        try:
+            picked = self._update_message(
+                "更新已就绪",
+                "新版本下载完成并通过校验。\n\n"
+                "点「立即重启」后程序会关闭、自动完成替换并重新启动"
+                "（你的配置、用例、模板都不会动）。",
+                buttons=["立即重启", "稍后"], default=0)
+        finally:
+            self._update_prompt_open = False
         if picked == "立即重启":
             self._apply_update_and_restart()
 
@@ -2948,7 +2955,8 @@ from gui.dialogs import (
     ImageViewDialog, StatusWordsDialog, PreconditionEditDialog,
     PreconditionsDialog, NewCaseDialog, TemplateCropDialog, _CropView, _to_qimage,
     validate_template, BatteryMonitorDialog,
-    apply_update_and_restart, prompt_ready_update,
+    apply_update_and_restart, prompt_ready_update, prompt_update,
+    dismissed_update_version, remember_update_dismissed, _update_settings,
 )
 from gui.step_card import (
     _make_field_widget, _int_of, _float_of, _int4_of, StepCard, _StepsHost,
@@ -2967,6 +2975,8 @@ __all__ = [
     "ImageViewDialog", "StatusWordsDialog", "PreconditionEditDialog",
     "PreconditionsDialog", "NewCaseDialog", "TemplateCropDialog", "_CropView",
     "_to_qimage", "validate_template", "BatteryMonitorDialog",
+    "apply_update_and_restart", "prompt_ready_update", "prompt_update",
+    "dismissed_update_version", "remember_update_dismissed", "_update_settings",
     "CASE_STATE_COLORS", "CASE_STATE_ROLE", "_LAMP_SIZE", "_ARROW_W",
     "_FIELD_LABEL_W", "_CHECK_MIN_H", "make_lamp_pixmap", "_LAMP_PIX",
     "lamp_pixmap", "lamp_icon", "_safe_relpath", "CATEGORY_COLORS",

@@ -24,6 +24,10 @@ def test_return_and_start_thresholds():
     assert ready_to_start(29, "work_status_charging", 30) is False
     assert ready_to_start(40, "work_status_idle", 30) is True
     assert ready_to_start(40, "work_status_dormant", 30) is True
+    # 已到站停稳, 烘干中也算就绪(用户 2026-11-30)
+    assert ready_to_start(40, "work_status_dry_mop", 30) is True
+    # 洗拖布是正在进行的任务, 仍不能开始
+    assert ready_to_start(40, "work_status_wash_mop", 30) is False
     # 回充途中/基站任务中不能开始
     assert ready_to_start(40, "work_status_back_charge", 30) is False
     assert ready_to_start(40, "work_status_go_charge", 30) is False

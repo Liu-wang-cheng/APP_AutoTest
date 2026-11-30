@@ -34,10 +34,12 @@ ROUND_DONE_STATUSES = frozenset({
 
 MAX_ERROR_RETRIES = 3
 
-#: 只有回到基站/停稳后才允许开始下一轮（不能再在回充途中启动清扫）
+#: 只有回到基站/停稳后才允许开始下一轮（不能再在回充途中启动清扫）。
+#: 烘干中(dry_mop)机器人已经到站停稳, 也算就绪(用户 2026-11-30);
+#: 洗拖布(wash_mop)是正在进行的任务, 仍不在此列。
 START_READY_STATUSES = frozenset({
     "work_status_charging", "work_status_full_charging",
-    "work_status_idle", "work_status_dormant",
+    "work_status_idle", "work_status_dormant", "work_status_dry_mop",
 })
 
 #: 启动清扫后，进入这些状态也算“任务已接受”（扫拖会先回站洗拖布再清扫）
@@ -59,8 +61,8 @@ def should_return_charge(battery, recharge_battery):
 def ready_to_start(battery, status, clean_battery):
     """电量 ≥ 清扫电量，且机器人已经回到基站/停稳，才允许开始下一轮。
 
-    回充途中(back_charge/go_charge)、基站任务(集尘/洗拖布/烘干)中都不启动，
-    避免机器还没到站就被重新下发清扫。
+    回充途中(back_charge/go_charge)、集尘/洗拖布任务中不启动，避免机器还没
+    到站就被重新下发清扫；烘干中(dry_mop)已经到站停稳，可以开始。
     """
     return battery >= clean_battery and status in START_READY_STATUSES
 

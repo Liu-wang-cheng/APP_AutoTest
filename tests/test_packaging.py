@@ -256,6 +256,170 @@ def test_force_update_mentions_mandatory(win, monkeypatch):
     assert "需更新" in dialogs[0][0], dialogs[0][0]
 
 
+# ── OTA 弹窗只能出现一次(用户 2026-11-30) ──
+
+def _update_result(version, force=False):
+    from core import updater
+    return updater.CheckResult(
+        "has_update", f"发现新版本 {version}",
+        updater.VersionInfo(version=version, release_date="2026-11-30",
+                            release_notes="更新内容"),
+        None, force)
+
+
+def _capture_update_dialogs(win, monkeypatch, pick="稍后再说"):
+    """记录更新弹窗并按 pick 返回(默认模拟用户点「稍后再说」)。"""
+    calls = []
+    state = {"dived": False}
+
+    def fake(heading, body="", kind="info", buttons=None, default=0):
+        texts = list(buttons or ["知道了"])
+        calls.append((heading, body, kind, texts))
+        return pick if pick in texts else texts[default]
+
+    monkeypatch.setattr(win, "_update_message", fake)
+    return calls, state, fake
+
+
+def _clear_update_dismissal():
+    """清掉"已提示过"记录(conftest 的 QSettings 替身是进程内共享的)。"""
+    import gui.main_window as mw
+    try:
+        mw.QSettings("vacuum_test", "case_studio").remove(
+            "update/dismissed_version")
+    except Exception:
+        pass
+
+
+def test_auto_check_does_not_repeat_same_version_prompt(win, monkeypatch):
+    """同一版本的自动检查只弹一次窗 —— 点过「稍后」后不重复打扰(用户 2026-11-30)。"""
+    _clear_update_dismissal()
+    dialogs, _state, _fake = _capture_update_dialogs(win, monkeypatch)
+    win._update_manual = False
+
+    win._on_update_checked(_update_result("71.1"))
+    assert len(dialogs) == 1, "第一次发现新版本应弹窗"
+
+    win._on_update_checked(_update_result("71.1"))
+    assert len(dialogs) == 1, "同一版本的自动检查又弹了一次窗"
+
+    # 更新的版本仍然要提示
+    win._on_update_checked(_update_result("71.2"))
+    assert len(dialogs) == 2, "出现了更新的版本应当再次提示"
+    _clear_update_dismissal()
+
+
+def test_dismissed_update_not_prompted_again_after_restart(win, monkeypatch):
+    """「稍后」的决定要跨重启生效: 新窗口/下次启动不再为同一版本弹窗。"""
+    import gui.main_window as mw
+    _clear_update_dismissal()
+    dialogs, _state, _fake = _capture_update_dialogs(win, monkeypatch)
+    win._update_manual = False
+    win._on_update_checked(_update_result("72.1"))
+    assert len(dialogs) == 1
+
+    w2 = mw.MainWindow()
+    try:
+        w2._update_timer.stop()
+        w2._first_check_timer.stop()
+        dialogs2, _s2, _f2 = _capture_update_dialogs(w2, monkeypatch)
+        w2._update_manual = False
+        w2._on_update_checked(_update_result("72.1"))
+        assert dialogs2 == [], "重启后同一版本不应再次弹窗"
+    finally:
+        w2.close()
+        w2.deleteLater()
+    _clear_update_dismissal()
+
+
+def test_manual_check_still_answers_for_dismissed_version(win, monkeypatch):
+    """用户主动点「检查更新」时仍要回应 —— 这是明确意图, 不是自动打扰。"""
+    _clear_update_dismissal()
+    dialogs, _state, _fake = _capture_update_dialogs(win, monkeypatch)
+    win._update_manual = False
+    win._on_update_checked(_update_result("73.1"))
+    assert len(dialogs) == 1
+
+    win._update_manual = True
+    win._on_update_checked(_update_result("73.1"))
+    assert len(dialogs) == 2, "手动检查应当再次给出更新提示"
+    _clear_update_dismissal()
+
+
+def test_force_update_ignores_previous_dismissal(win, monkeypatch):
+    """低于 min_version 的强制更新不受"稍后"影响, 必须继续提示。"""
+    _clear_update_dismissal()
+    dialogs, _state, _fake = _capture_update_dialogs(win, monkeypatch)
+    win._update_manual = False
+    win._on_update_checked(_update_result("74.1"))
+    assert len(dialogs) == 1
+
+    win._on_update_checked(_update_result("74.1", force=True))
+    assert len(dialogs) == 2, "强制更新必须再次提示"
+    assert dialogs[-1][3] == ["立即更新"], dialogs[-1][3]
+    _clear_update_dismissal()
+
+
+def test_update_prompt_is_single_instance(win, monkeypatch):
+    """弹窗还没关时又收到检查结果: 只保留一个弹窗, 不叠窗。"""
+    _clear_update_dismissal()
+    dialogs, state, fake = _capture_update_dialogs(win, monkeypatch)
+
+    def fake_dive(heading, body="", kind="info", buttons=None, default=0):
+        texts = list(buttons or ["知道了"])
+        dialogs.append((heading, body, kind, texts))
+        if not state["dived"]:
+            state["dived"] = True
+            win._on_update_checked(_update_result("75.1"))   # 弹窗期间又来一个结果
+        return "稍后再说"
+
+    monkeypatch.setattr(win, "_update_message", fake_dive)
+    win._update_manual = False
+    win._on_update_checked(_update_result("75.1"))
+    assert len(dialogs) == 1, "弹窗未关时不能叠出第二个更新弹窗"
+    _clear_update_dismissal()
+
+
+def test_ready_prompt_not_repeated_on_auto_check(win, tmp_path, monkeypatch):
+    """下载好但点了「稍后」: 后续自动检查不再反复弹「更新包已下载」。"""
+    _clear_update_dismissal()
+    bat = tmp_path / "_update.bat"
+    bat.write_text("@echo off\r\n", encoding="utf-8")
+    win._update_bat_path = str(bat)
+    win._update_ready_version = "76.1"
+    dialogs, _state, _fake = _capture_update_dialogs(win, monkeypatch, pick="稍后")
+
+    win._update_manual = False
+    win._on_update_checked(_update_result("76.1"))
+    assert len(dialogs) == 1 and dialogs[0][0] == "更新包已下载", dialogs
+
+    win._on_update_checked(_update_result("76.1"))
+    assert len(dialogs) == 1, "自动检查重复弹出「更新包已下载」"
+
+    win._update_manual = True
+    win._on_update_checked(_update_result("76.1"))
+    assert len(dialogs) == 2, "手动检查仍应提示已下载的更新包"
+    _clear_update_dismissal()
+
+
+def test_download_done_prompt_is_not_repeated_by_auto_check(win, tmp_path,
+                                                            monkeypatch):
+    """下载完成弹「更新已就绪」后, 自动检查不能再弹一次同样的提示。"""
+    _clear_update_dismissal()
+    bat = tmp_path / "_update.bat"
+    bat.write_text("@echo off\r\n", encoding="utf-8")
+    win._update_target_version = "77.1"
+    dialogs, _state, _fake = _capture_update_dialogs(win, monkeypatch,
+                                                     pick="稍后")
+    win._on_download_done(str(bat), "")
+    assert dialogs and dialogs[0][0] == "更新已就绪", dialogs
+
+    win._update_manual = False
+    win._on_update_checked(_update_result("77.1"))
+    assert len(dialogs) == 1, "「更新已就绪」之后自动检查又弹了一次"
+    _clear_update_dismissal()
+
+
 def test_check_update_never_raises_in_gui(win, monkeypatch):
     """检查更新出岔子不能把界面搞崩(它跑在启动路径上)。"""
     import gui.main_window as mw

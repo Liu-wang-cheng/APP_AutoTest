@@ -132,7 +132,7 @@ class LoopCleanPage(MapCacheMixin, QWidget):
         title.setStyleSheet("font-size:16px;font-weight:700;color:#1e293b;")
         head.addWidget(title)
         tip = QLabel("按组合轮换：电量 ≥ 清扫电量开始清扫，< 回充电量回充；"
-                     "次数 0 表示无限循环。")
+                     "回站停稳（含烘干中）即开始下一轮，次数 0 表示无限循环。")
         tip.setStyleSheet("color:#94a3b8;font-size:11px;")
         head.addWidget(tip)
         head.addStretch(1)
