@@ -515,6 +515,7 @@ EVENT_NAMES = {
     "error_double_rotate_rag_motor_open_short_circuit":
         "双旋转抹布电机开路或短路",
     "error_double_rotate_rag_motor_stuck": "双旋转抹布电机卡住",
+    "error_drum_telescopic_motor_stuck": "滚筒伸缩电机堵转",
     "error_drop": "地检异常",
     "error_fan_stuck": "风机卡住",
     "error_front_wall_dirty": "检测到正前方避障传感器脏事件",
@@ -553,8 +554,10 @@ EVENT_NAMES = {
     "error_right_wheel_stuck": "右轮卡住",
     "error_rocker_switch_off": "请打开船型开关",
     "error_rotate_rag_motor_stuck": "旋转拖布电机堵转",
+    "error_self_test_monitor_drop_false_trigger": "自检地检误触发异常",
     "error_sewage_tank_full": "污水箱已满",
     "error_side_brush_stuck": "边刷卡住",
+    "error_side_brush_telescoping": "边刷伸缩异常",
     "error_side_brush_telescoping_in": "伸缩边刷无法收回",
     "error_side_brush_telescoping_out": "伸缩边刷无法外摆",
     "error_three_in_one_mop_motor_open_short_circuit":
@@ -565,6 +568,9 @@ EVENT_NAMES = {
     "error_vibration_motor_stuck": "振动电机堵转",
     "error_virtual_trapped": "机器禁区被困事件",
     "error_water_box_empty": "检测到水箱中水量不足事件",
+    "error_wheel_lift_error": "越障辅助轮异常",
+    "error_wheel_lift_left_open_short_circuit": "左越障辅助轮开路或短路",
+    "error_wheel_lift_right_open_short_circuit": "右越障辅助轮开路或短路",
     "exit_silent_mode": "退出勿扰模式事件",
     "explore_map_finish_back_charger": "探索建图完成后回充事件",
     "firmware_upgrade_fail": "固件升级失败事件",

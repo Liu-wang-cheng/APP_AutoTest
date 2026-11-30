@@ -1076,10 +1076,18 @@ def render_report(result):
         lines.append("| 时间 | 故障事件 | 中文含义 | 当时状态 | 设备日志 |")
         lines.append("| --- | --- | --- | --- | --- |")
         for f in faults:
+            ev = f.get("event", "")
+            # 优先用**当前**翻译表(报告可能在事件翻译补充后才生成);
+            # 翻译表没有时用记录里的名字, 仍没有就明确标注, 不再重复英文
+            cn = event_name(ev)
+            if not cn or cn == ev:
+                cn = f.get("name") or ""
+            if not cn or cn == ev:
+                cn = "未收录中文名"
             lines.append("| %s | %s | %s | %s | %s |"
                          % (datetime.fromtimestamp(f["ts"])
-                            .strftime("%H:%M:%S"), f.get("event", ""),
-                            f.get("name") or event_name(f.get("event", "")),
+                            .strftime("%H:%M:%S"), ev,
+                            cn,
                             f.get("status", ""),
                             str(f.get("detail", "")).replace("|", "\\|")[:160]))
         lines.append("")
@@ -1467,8 +1475,10 @@ def run_endurance(ip, mode="sweepOnly", fan_level=4, water_level=0,
         def fault_summary(limit=6):
             events = []
             for f in (result.get("faults") or [])[-limit:]:
-                if f["event"] not in events:
-                    events.append(f["event"])
+                label = (f.get("name") or event_name(f.get("event", ""))
+                         or f["event"])
+                if label not in events:
+                    events.append(label)
             return "、".join(events) if events else "未捕获到故障事件"
 
         while True:

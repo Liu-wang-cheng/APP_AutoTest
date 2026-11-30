@@ -356,6 +356,14 @@ def test_presets_cover_all_vendor_simulation_events():
     # 配置里没有中文名的事件也要有中文翻译, 不能直接显示 identifier
     assert all(p["name"] != p["event"] for p in ps)
     assert faults.event_name("error_sewage_tank_full") == "污水箱已满"
+    # 日志里实际会出现、但不在厂商模拟表里的事件也要有中文名
+    # (续航报告「中文含义」列曾经因为缺这几条直接显示英文事件名, 用户 2026-11-30)
+    for ev in ("error_wheel_lift_error",
+               "error_wheel_lift_left_open_short_circuit",
+               "error_wheel_lift_right_open_short_circuit",
+               "error_drum_telescopic_motor_stuck",
+               "error_side_brush_telescoping"):
+        assert faults.event_name(ev) != ev, ev
     # 被困属于状态故障, 不是硬件故障
     for ev in ("error_physical_trapped", "error_virtual_trapped"):
         item = next(p for p in ps if p["event"] == ev)

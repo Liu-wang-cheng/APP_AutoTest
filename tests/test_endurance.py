@@ -81,6 +81,27 @@ def test_render_report_has_core_sections():
     assert "start_clean_from_chg_bat_value" in text
 
 
+def test_report_fault_events_show_chinese_meaning():
+    """故障事件表的「中文含义」列不能直接重复英文事件名(用户 2026-11-30)。"""
+    text = render_report({
+        "faults": [
+            {"ts": 30, "event": "error_wheel_lift_error",
+             "status": "work_status_error", "detail": "x"},
+            {"ts": 40, "event": "error_not_in_table",
+             "status": "work_status_error", "detail": "y"},
+        ],
+        "events": [], "ten_percent": [], "samples": [],
+    })
+    # 已收录的事件显示中文
+    assert "越障辅助轮异常" in text
+    # 未收录的事件在中文列不重复英文, 明确标出来
+    assert "未收录中文名" in text
+    for line in text.splitlines():
+        if line.startswith("| ") and "error_wheel_lift_error" in line:
+            cols = [c.strip() for c in line.strip("|").split("|")]
+            assert cols[2] == "越障辅助轮异常", cols
+
+
 def test_shutdown_reached_needs_low_battery_and_offline():
     assert shutdown_reached(4, "work_status_back_charge", 60) is True
     assert shutdown_reached(4, "work_status_back_charge", 10) is False

@@ -218,13 +218,17 @@ def add_battery_sheet(wb, d, title_suffix):
             put(ws, r, 2, time.strftime(
                 "%H:%M:%S", time.localtime(x["ts"])), align="center")
             put(ws, r, 3, x.get("event", ""))
-            name = x.get("name")
-            if not name:
-                try:
-                    from core.apos.faults import event_name
-                    name = event_name(x.get("event", ""))
-                except Exception:
-                    name = x.get("event", "")
+            ev = x.get("event", "")
+            name = None
+            try:
+                from core.apos.faults import event_name
+                name = event_name(ev)
+            except Exception:
+                name = None
+            if not name or name == ev:
+                name = x.get("name") or ""
+            if not name or name == ev:
+                name = "未收录中文名"
             put(ws, r, 4, name)
             put(ws, r, 5, x.get("status", ""), align="center")
             border_row(ws, r, 5)
