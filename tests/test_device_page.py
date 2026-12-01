@@ -1178,9 +1178,10 @@ def test_main_window_toolbar_wraps_and_nav_status_fits(qapp, monkeypatch, tmp_pa
         w.resize(1080, 720)
         w.show()
         qapp.processEvents()
-        assert w.minimumSizeHint().width() <= 1200
+        # 左侧导航占 120px: 最小宽度按 1280 屏幕约束(用户 2026-12-01)
+        assert w.minimumSizeHint().width() <= 1280
         nav = w.page_nav
-        assert nav.dev_status.geometry().right() <= nav.width()
+        assert nav.dev_status.geometry().right() <= nav.conn_bar.width()
     finally:
         w.close()
 
@@ -3894,3 +3895,28 @@ def test_loop_pick_area_clears_row_after_clear_and_confirm(qapp, monkeypatch,
     p._pick_area(cell)
     assert p._row_values(row)[5] == ""
     assert p._row_zones(row) == [] and p._row_point(row) == []
+
+
+def test_left_vertical_nav_layout(qapp):
+    """左侧竖向导航 + 右上角一行连接控件(用户 2026-12-01)。"""
+    from gui.app_pages import PageNav
+    nav = PageNav()
+    nav.rail.resize(120, 640)
+    nav.rail.show()
+    qapp.processEvents()
+    # 页面项竖排: 设备参数在自动化测试下方
+    assert nav.btn_device.y() > nav.btn_test.y()
+    assert nav.btn_ai.y() > nav.btn_reloc.y()
+    # 连接控件在同一行
+    nav.conn_bar.resize(1100, 40)
+    nav.conn_bar.show()
+    qapp.processEvents()
+    assert nav.robot_scan_btn.y() == nav.robot_connect_btn.y()
+    assert nav.run_status.y() == nav.dev_status.y()
+    assert nav.robot_connect_btn.geometry().right() <= nav.conn_bar.width()
+    # ★ rail/conn_bar 会被 addWidget 到主窗口布局(reparent 出 PageNav),
+    #   样式必须直接挂在它们身上, 否则左栏退回全局按钮样式(2026-12-01)。
+    assert "pageTab" in nav.rail.styleSheet()
+    assert "connBar" in nav.conn_bar.styleSheet()
+    nav.rail.close()
+    nav.conn_bar.close()

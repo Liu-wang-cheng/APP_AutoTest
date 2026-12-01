@@ -9,7 +9,8 @@ import re
 import time
 
 from PySide6.QtCore import QEvent, Qt, QTimer
-from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QListWidget,
+from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel,
+                                QListWidget, QScrollArea,
                                 QMessageBox, QPushButton, QStackedWidget,
                                 QVBoxLayout, QWidget)
 
@@ -22,14 +23,21 @@ from gui.sdk_setup import ensure_sdk
 from gui.widgets import NoWheelComboBox
 _NAV_QSS = """
 QPushButton#pageTab {
-    background: transparent; border: none; border-bottom: 2px solid transparent;
-    padding: 8px 10px 6px; color: #94a3b8; font-size: 12.5px;
+    background: transparent; border: none; border-left: 3px solid transparent;
+    border-radius: 0;
+    padding: 10px 16px; color: #64748b; font-size: 13px; text-align: left;
 }
-QPushButton#pageTab:hover { color: #475569; }
+QPushButton#pageTab:hover { background: #f1f5f9; color: #334155; }
 QPushButton#pageTab:checked {
-    color: #2563eb; border-bottom-color: #2563eb; font-weight: 700;
+    color: #1d4ed8; background: #eff6ff; border-left-color: #2563eb;
+    font-weight: 700;
 }
-QLabel#navStatus { color: #475569; font-size: 11px; padding-left: 14px; }
+QWidget#leftRail { background: #f8fafc; border-right: 1px solid #e2e8f0; }
+/* 滚动区/内容层透明, 露出 leftRail 底色(全局 QWidget 规则会把它们刷成 #f4f6f9) */
+QWidget#railHost, QWidget#qt_scrollarea_viewport { background: transparent; }
+QWidget#connBar { background: #ffffff; border-bottom: 1px solid #e2e8f0; }
+QLabel#navStatus { color: #475569; font-size: 11px; padding-left: 6px; }
+QLabel#railVersion { color: #94a3b8; font-size: 11px; padding: 8px 16px; }
 """
 
 
@@ -147,70 +155,19 @@ class _RobotIpCombo(NoWheelComboBox):
 
 
 class PageNav(QWidget):
+    """左侧竖向导航 + 右上角一行连接控件(用户 2026-12-01 改版)。
+
+    ★ 自身不参与布局: 对外暴露 `rail`(左侧导航栏) 和 `conn_bar`(右上角
+      连接/状态一行), 由 install_pages 放到主布局对应位置。对外接口与旧版
+      保持一致, 页面代码和现有测试不需要改。
+    ★ 页面多时左栏可滚轮滚动; 新增页面只在 _build_rail 的列表里加一项。
+    """
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setStyleSheet(_NAV_QSS)
-        h = QHBoxLayout(self)
-        h.setContentsMargins(14, 0, 14, 0)
-        h.setSpacing(2)
-        self.btn_test = QPushButton("自动化测试")
-        self.btn_device = QPushButton("设备参数")
-        self.btn_endurance = QPushButton("续航测试")
-        self.btn_loop = QPushButton("循环清扫")
-        self.btn_reloc = QPushButton("重定位测试")
-        self.btn_fault = QPushButton("灯显语音测试")
-        self.btn_ai = QPushButton("AI 配置")
-        for b in (self.btn_test, self.btn_device, self.btn_endurance,
-                  self.btn_loop, self.btn_reloc, self.btn_fault, self.btn_ai):
-            b.setObjectName("pageTab")
-            b.setCheckable(True)
-            b.setAutoExclusive(True)
-            h.addWidget(b)
-        h.addStretch(1)
-        # ★ 扫地机连接全局控件(用户 2026-11-27): 全工具只有这一份 IP 下拉 +
-        #   连接/断开按钮。右上角分两行(用户 2026-11-27): 上=IP 与连接按钮,
-        #   下=运行/连接状态指示灯。
-        right = QWidget()
-        rv = QVBoxLayout(right)
-        rv.setContentsMargins(0, 3, 0, 3)
-        rv.setSpacing(2)
-        ip_line = QHBoxLayout()
-        ip_line.setContentsMargins(0, 0, 0, 0)
-        ip_line.setSpacing(6)
-        ip_line.addStretch(1)
-        self.robot_ip_combo = _RobotIpCombo()
-        self.robot_ip_combo.setEditable(True)
-        self.robot_ip_combo.setMinimumWidth(200)
-        self.robot_ip_combo.lineEdit().setPlaceholderText("扫描或输入 IP")
-        self.robot_ip_combo.setToolTip("扫描或输入扫地机 IP, 选定后自动连接")
-        ip_line.addWidget(self.robot_ip_combo)
-        self.robot_scan_btn = QPushButton("扫描")
-        self.robot_scan_btn.setObjectName("chipBtn")
-        ip_line.addWidget(self.robot_scan_btn)
-        # 一个按钮: 未连接=连接, 已连接=断开(用户 2026-11-27)
-        self.robot_connect_btn = QPushButton("连接")
-        self.robot_connect_btn.setObjectName("chipBtn")
-        ip_line.addWidget(self.robot_connect_btn)
-        status_line = QHBoxLayout()
-        status_line.setContentsMargins(0, 0, 0, 0)
-        status_line.setSpacing(10)
-        status_line.addStretch(1)
-        self.run_status = QLabel("● 空闲")
-        self.run_status.setObjectName("navStatus")
-        self.dev_status = QLabel("● 扫地机未连接")
-        self.dev_status.setObjectName("navStatus")
-        status_line.addWidget(self.run_status)
-        status_line.addWidget(self.dev_status)
-        rv.addLayout(ip_line)
-        rv.addLayout(status_line)
-        h.addWidget(right)
-        self._right_block = right
-        # 全局提示(更新下载进度等): 悬浮在导航条正中间, 各页面都能看到
-        self.center_msg = QLabel("", self)
-        self.center_msg.setStyleSheet(
-            "color:#2563eb;font-size:11px;background:transparent;")
-        self.center_msg.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-        self.center_msg.hide()
+        self._build_rail()
+        self._build_conn_bar()
         self._nav_combo_floor = 200
         self._nav_combo_cap = 520
         self._compact = False
@@ -218,33 +175,113 @@ class PageNav(QWidget):
         self._active = set()
         self.btn_test.setChecked(True)
 
+    # ── 左侧导航栏 ──
+    def _build_rail(self):
+        from core.version import __version__ as app_version
+
+        self.rail = QWidget(self)
+        self.rail.setObjectName("leftRail")
+        # ★ rail/conn_bar 会被 addWidget 到主窗口布局, reparent 后不再是
+        #   PageNav 的子控件; 样式必须直接挂在它们各自身上(2026-12-01)。
+        self.rail.setStyleSheet(_NAV_QSS)
+        # ★ 宽度只保证最长页签「灯显语音测试」(78px) 完整显示(用户 2026-12-01):
+        #   3px 左边条 + 16px 左右内距 + 78px 文字 = 113px, 取 120px 留余量。
+        self.rail.setFixedWidth(120)
+        rv = QVBoxLayout(self.rail)
+        rv.setContentsMargins(0, 8, 0, 6)
+        rv.setSpacing(0)
+
+        host = QWidget()
+        host.setObjectName("railHost")
+        ph = QVBoxLayout(host)
+        ph.setContentsMargins(0, 0, 0, 0)
+        ph.setSpacing(2)
+        for attr, text in (("btn_test", "自动化测试"),
+                           ("btn_device", "设备参数"),
+                           ("btn_endurance", "续航测试"),
+                           ("btn_loop", "循环清扫"),
+                           ("btn_reloc", "重定位测试"),
+                           ("btn_fault", "灯显语音测试"),
+                           ("btn_ai", "AI 配置")):
+            b = QPushButton(text)
+            b.setObjectName("pageTab")
+            b.setCheckable(True)
+            b.setAutoExclusive(True)
+            b.setCursor(Qt.PointingHandCursor)
+            setattr(self, attr, b)
+            ph.addWidget(b)
+        ph.addStretch(1)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setWidget(host)
+        rv.addWidget(scroll, 1)
+
+        ver = QLabel("v%s" % app_version)
+        ver.setObjectName("railVersion")
+        ver.setAlignment(Qt.AlignCenter)
+        rv.addWidget(ver)
+
+    # ── 右上角连接/状态一行 ──
+    def _build_conn_bar(self):
+        self.conn_bar = QWidget(self)
+        self.conn_bar.setObjectName("connBar")
+        self.conn_bar.setStyleSheet(_NAV_QSS)
+        ch = QHBoxLayout(self.conn_bar)
+        ch.setContentsMargins(10, 5, 12, 5)
+        ch.setSpacing(6)
+        # 全局提示(更新下载进度等): 居中在顶栏空闲区
+        self.center_msg = QLabel("")
+        self.center_msg.setStyleSheet("color:#2563eb;font-size:11px;")
+        self.center_msg.hide()
+        ch.addStretch(1)
+        ch.addWidget(self.center_msg)
+        ch.addStretch(1)
+
+        self.robot_ip_combo = _RobotIpCombo()
+        self.robot_ip_combo.setEditable(True)
+        self.robot_ip_combo.setMinimumWidth(200)
+        self.robot_ip_combo.lineEdit().setPlaceholderText("扫描或输入 IP")
+        self.robot_ip_combo.setToolTip("扫描或输入扫地机 IP, 选定后自动连接")
+        ch.addWidget(self.robot_ip_combo)
+        self.robot_scan_btn = QPushButton("扫描")
+        self.robot_scan_btn.setObjectName("chipBtn")
+        ch.addWidget(self.robot_scan_btn)
+        # 一个按钮: 未连接=连接, 已连接=断开(用户 2026-11-27)
+        self.robot_connect_btn = QPushButton("连接")
+        self.robot_connect_btn.setObjectName("chipBtn")
+        ch.addWidget(self.robot_connect_btn)
+
+        self.run_status = QLabel("● 空闲")
+        self.run_status.setObjectName("navStatus")
+        self.dev_status = QLabel("● 扫地机未连接")
+        self.dev_status.setObjectName("navStatus")
+        ch.addWidget(self.run_status)
+        ch.addWidget(self.dev_status)
+        self.conn_bar.installEventFilter(self)
+
+    def eventFilter(self, obj, ev):
+        if obj is getattr(self, "conn_bar", None) and ev.type() == QEvent.Resize:
+            self._fit_for_width(self.conn_bar.width())
+        return super().eventFilter(obj, ev)
+
+    def _fit_for_width(self, width):
+        compact = width < 1000
+        if compact != self._compact:
+            self._compact = compact
+            self._nav_combo_floor = 130 if compact else 200
+            self._nav_combo_cap = 260 if compact else 520
+        self.fit_robot_combo()
+
     def set_center_message(self, text):
-        """导航条正中间显示全局提示(更新下载进度等); 空字符串 = 隐藏。"""
+        """顶栏中间显示全局提示(更新下载进度等); 空字符串 = 隐藏。"""
         text = str(text or "")
         self.center_msg.setText(text)
-        if not text:
-            self.center_msg.hide()
-            return
-        self._place_center_msg()
-
-    def _place_center_msg(self):
-        """把提示居中放在导航条空闲区(不压住标签页/右侧连接控件)。"""
-        if not self.center_msg.text():
-            return
-        self.center_msg.adjustSize()
-        w = self.center_msg.width()
-        left = self.btn_ai.geometry().right() + 12
-        right_widget = getattr(self, "_right_block", None)
-        right = (right_widget.geometry().left() - 12
-                 if right_widget is not None else self.width())
-        if right - w < left:
-            self.center_msg.hide()      # 太窄放不下, 不硬塞
-            return
-        x = (self.width() - w) // 2
-        x = max(left, min(x, right - w))
-        self.center_msg.move(x, (self.height() - self.center_msg.height()) // 2)
-        self.center_msg.show()
-        self.center_msg.raise_()
+        self.center_msg.setVisible(bool(text))
+        if text:
+            self.center_msg.raise_()
 
     def set_active(self, name):
         btn = {"device": self.btn_device, "endurance": self.btn_endurance,
@@ -270,7 +307,7 @@ class PageNav(QWidget):
 
     def set_device(self, connected, label=""):
         if connected:
-            # label = 型号-SN(IP 已在左侧输入框), 完整值放 tooltip
+            # label = 型号-SN(IP 已在输入框), 完整值放 tooltip
             short = str(label or "")
             self.dev_status.setText(
                 "● 已连接" + (f" · {short}" if short else ""))
@@ -289,15 +326,9 @@ class PageNav(QWidget):
         self.dev_status.setStyleSheet("color:#d97706;font-size:11px;")
 
     def resizeEvent(self, ev):
-        """窄窗口自适应(用户 2026-11-27): 收窄 IP 框, 未连接时藏「断开」。"""
+        """兼容旧调用: 自身尺寸变化时同样收窄 IP 框。"""
         super().resizeEvent(ev)
-        compact = self.width() < 1250
-        if compact != self._compact:
-            self._compact = compact
-            self._nav_combo_floor = 130 if compact else 200
-            self._nav_combo_cap = 260 if compact else 520
-        self.fit_robot_combo()
-        self._place_center_msg()
+        self._fit_for_width(self.width())
 
     def fit_robot_combo(self):
         """输入框只按 IP 定宽(选中后只显示 IP); 下拉弹层仍按最长项放宽。
@@ -311,7 +342,6 @@ class PageNav(QWidget):
         width = max(150, min(fm.horizontalAdvance(current) + 34, 240))
         if combo.width() != width:
             combo.setFixedWidth(width)
-        # 下拉列表保持 型号-SN-IP 的完整宽度, 但绝不能超出当前窗口
         items = [combo.itemText(i) for i in range(combo.count())]
         longest = max((fm.horizontalAdvance(t) for t in items), default=0)
         view = combo.view()
@@ -605,12 +635,19 @@ def install_pages(window, test_page):
     window.robot_ip_combo = nav.robot_ip_combo
     bind_robot_ip(window, device)
 
+    # ★ 左侧竖向导航 + 右侧(顶部连接/状态一行 + 页面内容), 用户 2026-12-01
     root = QWidget()
-    v = QVBoxLayout(root)
-    v.setContentsMargins(0, 0, 0, 0)
-    v.setSpacing(0)
-    v.addWidget(nav)
-    v.addWidget(stack, 1)
+    h = QHBoxLayout(root)
+    h.setContentsMargins(0, 0, 0, 0)
+    h.setSpacing(0)
+    h.addWidget(nav.rail)
+    right = QWidget()
+    rv = QVBoxLayout(right)
+    rv.setContentsMargins(0, 0, 0, 0)
+    rv.setSpacing(0)
+    rv.addWidget(nav.conn_bar)
+    rv.addWidget(stack, 1)
+    h.addWidget(right, 1)
 
     if not os.environ.get("PYTEST_CURRENT_TEST") and not os.environ.get("APOS_SKIP_SDK_PROMPT"):
         def startup_check():

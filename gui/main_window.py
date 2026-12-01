@@ -39,6 +39,11 @@ from gui.window_state import restore_geometry, save_geometry
 
 CASES_DIR = os.path.join(BASE_DIR, "Test_cases")
 
+# 首次启动默认窗口尺寸(客户区, 逻辑像素; 用户 2026-12-01 按当前实际使用尺寸定,
+# 取代原来的「屏幕可用区域 80%」; 小屏幕上会收缩到可用区域以内)
+DEFAULT_WIN_W = 1015
+DEFAULT_WIN_H = 669
+
 
 class MainWindow(CaseFileMixin, QMainWindow):
     log_signal = Signal(str)      # 后台线程/核心模块的日志 → 运行日志页签
@@ -67,7 +72,7 @@ class MainWindow(CaseFileMixin, QMainWindow):
         # ★ 三条提示合并成一行(用户 2026-11-06): 用例状态 | 运行状态 | 环境提示
         v.addWidget(self._build_hint_row())
         v.addWidget(self._build_env_strip())
-        # ★ 用例列表(左,固定宽 200) | 右列 = 组/用例信息条(上)+ 步骤详情(下)
+        # ★ 用例列表(左,固定宽 170) | 右列 = 组/用例信息条(上)+ 步骤详情(下)
         #   同一垂直列 —— 步骤详情与组信息同列,不横跨在列表/信息条下方
         #   (2026-09-21 二次调整;列表仍在左侧,右侧是「组信息+步骤详情」)
         case_panel = self._build_case_list()
@@ -94,11 +99,13 @@ class MainWindow(CaseFileMixin, QMainWindow):
         QShortcut(QKeySequence("Ctrl+S"), self, self.on_save)
 
         # ★ 窗口几何(用户 2026-11-06 要求): 记住上次的大小/位置/最大化状态,
-        #   下次启动沿用; 只有首次启动(或设置丢失)才用「屏幕可用区域 80%」居中。
-        #   之前是故意不保存的(保证每次一致), 用户现在改成沿用上次。
+        #   下次启动沿用; 只有首次启动(或设置丢失)才用默认尺寸居中。
+        #   ★ 默认尺寸不再取屏幕 80%(用户 2026-12-01), 改为当前实际使用尺寸,
+        #     小屏幕上收缩到可用区域内。
         if not (restore_geometry(self)):
             avail = QApplication.primaryScreen().availableGeometry()
-            w, h = int(avail.width() * 0.8), int(avail.height() * 0.8)
+            w = min(DEFAULT_WIN_W, avail.width() - 20)
+            h = min(DEFAULT_WIN_H, avail.height() - 20)
             self.resize(w, h)
             self.move(avail.x() + (avail.width() - w) // 2,
                       avail.y() + (avail.height() - h) // 2)
@@ -774,7 +781,7 @@ class MainWindow(CaseFileMixin, QMainWindow):
         self.case_list = CaseListWidget()
         self.case_list.setObjectName("caseList")
         self.case_list.set_owner(self)
-        self.case_list.setFixedWidth(200)    # 宽度与设备下拉框视觉对齐;高度随步骤详情区填满右列
+        self.case_list.setFixedWidth(170)    # 缩短一点(用户 2026-12-01);高度随步骤详情区填满右列
         self._case_states = {}               # path → 'running'/'passed'/'failed'(状态灯)
         #: 右键/快捷键"复制用例"的源文件(进程内剪贴板; 不走系统剪贴板, 避免路径泄露到别处)
         self._case_clipboard = None
