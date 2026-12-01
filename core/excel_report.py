@@ -14,7 +14,7 @@ from openpyxl.worksheet.hyperlink import Hyperlink
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 
 from core import timefmt as _tf
-from core.driver import BASE_DIR, REPORT_SUBDIRS
+from core.driver import BASE_DIR, REPORT_SUBDIRS, unique_path
 
 
 def case_sheet_name(case_name, run_no=None):
@@ -62,7 +62,8 @@ class ExcelReport:
             reports_dir = os.path.join(
                 BASE_DIR, "reports", REPORT_SUBDIRS["automation"])
             os.makedirs(reports_dir, exist_ok=True)
-            path = os.path.join(reports_dir, f"test_report_{ts}.xlsx")
+            path = unique_path(os.path.join(
+                reports_dir, f"test_report_{ts}.xlsx"))
         self.path = path
         self.wb = Workbook()
         self.summary_ws = self.wb.active

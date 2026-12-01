@@ -30,8 +30,7 @@ def _segment(data, w=4, h=3, res=0.05, x_min=0.0, y_min=0.0):
     return head + lz4.block.compress(bytes(data), store_size=False)
 
 
-def test_parse_map_tar_reads_record_bundle():
-    """APOS 读回的 record.tar.gz 字节可以直接解析(与 SSH 同一套文件)。"""
+def _map_tar_bytes():
     seg = [1, 1, 0, 255, 1, 1, 0, 255, 2, 2, 0, 255]
     files = {
         "map_record.map": bytes([127] * 12),
@@ -47,11 +46,39 @@ def test_parse_map_tar_reads_record_bundle():
             info = tarfile.TarInfo("./" + name)
             info.size = len(data)
             tf.addfile(info, io.BytesIO(data))
-    data = parse_map_tar(buf.getvalue())
+    return buf.getvalue(), seg
+
+
+def test_parse_map_tar_reads_record_bundle():
+    """APOS 读回的 record.tar.gz 字节可以直接解析(与 SSH 同一套文件)。"""
+    raw, seg = _map_tar_bytes()
+    data = parse_map_tar(raw)
     assert (data["width"], data["height"]) == (4, 3)
     assert data["segment"] == bytes(seg)
     assert data["areas"] == {"areaValue": []}
     assert data["charger_pose"] == [-0.75, -0.06]
+
+
+def test_fetch_map_reuses_shared_stream(monkeypatch):
+    """有共享推送流时直接用同一句柄读地图，不再新开 libapos 会话。"""
+    import core.apos.map_data as md
+    raw, _seg = _map_tar_bytes()
+    used = []
+
+    class St:
+        running = True
+
+        def read_file_bytes(self, path, timeout_ms=0):
+            used.append(path)
+            return raw
+
+    def boom(*_a, **_k):
+        raise AssertionError("不应新开 UploadStream")
+
+    monkeypatch.setattr("core.apos.stream.UploadStream", boom)
+    data = md.fetch_map("1.2.3.4", stream=St())
+    assert (data["width"], data["height"]) == (4, 3)
+    assert used == [md.MAP_TAR_PATH]
 
 
 def test_fetch_map_prefers_apos_and_falls_back_to_ssh(monkeypatch):
@@ -60,7 +87,7 @@ def test_fetch_map_prefers_apos_and_falls_back_to_ssh(monkeypatch):
 
     calls = []
 
-    def apos(ip, timeout):
+    def apos(ip, timeout, stream=None):
         calls.append("apos")
         return {"via": "apos"}
 
@@ -73,7 +100,7 @@ def test_fetch_map_prefers_apos_and_falls_back_to_ssh(monkeypatch):
     assert md.fetch_map("1.2.3.4") == {"via": "apos"}
     assert calls == ["apos"]
 
-    def apos_fail(ip, timeout):
+    def apos_fail(ip, timeout, stream=None):
         raise RuntimeError("no apos")
 
     monkeypatch.setattr(md, "_fetch_map_apos", apos_fail)
@@ -165,7 +192,7 @@ def test_loop_page_prefetches_map_after_connect(qapp, monkeypatch):
     class Dev(QObject):
         connect_finished = Signal(bool, str, str)
 
-    monkeypatch.setattr(area_cell, "fetch_map",
+    monkeypatch.setattr(area_cell, "fetch_map_isolated",
                         lambda ip, **kw: {"ip": ip, "loaded": True})
     dev = Dev()
     p = L.LoopCleanPage(device=dev)
@@ -227,3 +254,97 @@ def test_selector_dialog_locks_mode_by_clean_type(qapp):
     assert free.mode_combo.isEnabled()
     free.mode_combo.setCurrentIndex(free.mode_combo.findData("zones"))
     assert free.mode == "zones"
+
+
+def test_zone_limit_is_ten_with_hint(qapp):
+    """划区最多 10 个, 超出第 11 个只提示不添加(用户 2026-12-01)。"""
+    from gui.map_picker import MapSelectorDialog
+
+    data = parse_map_files(bytes([127] * 12), json.dumps(META).encode(), b"")
+    dlg = MapSelectorDialog(data, mode="zones")
+    for _ in range(10):
+        assert dlg._add_zone([0, 0, 1000, 1000])
+    assert len(dlg.zones) == 10
+    assert dlg._add_zone([0, 0, 1000, 1000]) is False
+    assert len(dlg.zones) == 10
+    assert "最多" in dlg.info.text()
+
+
+def test_zone_right_click_deletes_zone(qapp):
+    """右键删除对应划区, 剩余区域重新编号(用户 2026-12-01)。"""
+    from gui.map_picker import MapSelectorDialog
+
+    data = parse_map_files(bytes([127] * 12), json.dumps(META).encode(), b"")
+    dlg = MapSelectorDialog(data, mode="zones",
+                            zones=[[0, 0, 500, 500], [1000, 0, 1500, 500]])
+    dlg._render()
+    assert len(dlg.zones) == 2 and len(dlg._zone_items) == 2
+    dlg._delete_zone(dlg._zone_items[0])
+    assert dlg.zones == [[1000, 0, 1500, 500]]
+    assert len(dlg._zone_items) == 1
+
+
+def test_render_resets_drag_state(qapp):
+    """整张重画后交互状态必须清空: 拖拽/临时矩形引用的图元已被场景删除,
+    不重置会 use-after-free(用户 2026-12-01 测划区上限/右键删除时闪退)。"""
+    from PySide6.QtCore import QPointF
+    from gui.map_picker import MapSelectorDialog
+
+    data = parse_map_files(bytes([127] * 12), json.dumps(META).encode(), b"")
+    dlg = MapSelectorDialog(data, mode="zones")
+    dlg._origin = QPointF(1, 1)
+    dlg._temp = dlg.scene.addRect(0, 0, 5, 5)
+    dlg._drag = {"item": dlg._temp, "start": QPointF(0, 0), "pos": QPointF()}
+    dlg._render()
+    assert dlg._origin is None and dlg._temp is None and dlg._drag is None
+
+
+def test_clear_then_confirm_accepts_empty(qapp, monkeypatch):
+    """点「清空选择」后再按确定 = 接受空选择(用于把组合行的选区清掉)。"""
+    from PySide6.QtWidgets import QDialog, QMessageBox
+    from gui.map_picker import MapSelectorDialog
+
+    data = parse_map_files(bytes([127] * 12), json.dumps(META).encode(), b"")
+    dlg = MapSelectorDialog(data, mode="rooms", rooms=[2, 3])
+    asked = []
+    monkeypatch.setattr(
+        QMessageBox, "question",
+        staticmethod(lambda *a, **k: asked.append(1) or QMessageBox.No))
+    dlg._clear()
+    dlg._accept()
+    assert asked == [], "用户明确清空过, 不应再问'要不要退出'"
+    assert dlg.result() == QDialog.Accepted
+    assert dlg.rooms == [] and dlg.zones == [] and dlg.point is None
+
+
+def test_empty_confirm_without_change_asks_exit(qapp, monkeypatch):
+    """没做任何修改就点确定: 先问要不要退出, 选否保持在弹窗里。"""
+    from PySide6.QtWidgets import QDialog, QMessageBox
+    from gui.map_picker import MapSelectorDialog
+
+    data = parse_map_files(bytes([127] * 12), json.dumps(META).encode(), b"")
+    dlg = MapSelectorDialog(data, mode="zones")
+    monkeypatch.setattr(
+        QMessageBox, "question", staticmethod(lambda *a, **k: QMessageBox.No))
+    dlg._accept()
+    assert dlg.result() != QDialog.Accepted
+
+
+def test_zone_min_size_is_one_meter(qapp):
+    """单个划区不能小于 1×1 m, 太小只提示不添加(用户 2026-12-01)。"""
+    from gui.map_picker import MapSelectorDialog
+
+    data = parse_map_files(bytes([127] * 12), json.dumps(META).encode(), b"")
+    dlg = MapSelectorDialog(data, mode="zones")
+    assert dlg._add_zone([0, 0, 999, 1000]) is False
+    assert dlg.zones == []
+    assert "不能小于" in dlg.info.text()
+    assert dlg._add_zone([0, 0, 1000, 1000]) is True
+
+
+def test_rooms_display_sorted_by_id(qapp):
+    """组合里的房间名按 ID 升序显示, 与点选顺序无关(用户 2026-12-01)。"""
+    from gui.area_cell import rooms_text
+
+    assert rooms_text([3, 1, 2]) == "房间1 房间2 房间3"
+    assert rooms_text("房间5 房间2") == "房间2 房间5"

@@ -17,6 +17,7 @@ from gui.ai_config_page import AiConfigPage
 from gui.device_page import DevicePage
 from gui.endurance_page import EnduranceCloseFilter, EndurancePage
 from gui.loop_clean_page import LoopCleanPage, LoopCloseFilter
+from gui.relocation_page import RelocationPage, RelocCloseFilter
 from gui.sdk_setup import ensure_sdk
 from gui.widgets import NoWheelComboBox
 _NAV_QSS = """
@@ -156,10 +157,11 @@ class PageNav(QWidget):
         self.btn_device = QPushButton("设备参数")
         self.btn_endurance = QPushButton("续航测试")
         self.btn_loop = QPushButton("循环清扫")
+        self.btn_reloc = QPushButton("重定位测试")
         self.btn_fault = QPushButton("灯显语音测试")
         self.btn_ai = QPushButton("AI 配置")
         for b in (self.btn_test, self.btn_device, self.btn_endurance,
-                  self.btn_loop, self.btn_fault, self.btn_ai):
+                  self.btn_loop, self.btn_reloc, self.btn_fault, self.btn_ai):
             b.setObjectName("pageTab")
             b.setCheckable(True)
             b.setAutoExclusive(True)
@@ -202,6 +204,13 @@ class PageNav(QWidget):
         rv.addLayout(ip_line)
         rv.addLayout(status_line)
         h.addWidget(right)
+        self._right_block = right
+        # 全局提示(更新下载进度等): 悬浮在导航条正中间, 各页面都能看到
+        self.center_msg = QLabel("", self)
+        self.center_msg.setStyleSheet(
+            "color:#2563eb;font-size:11px;background:transparent;")
+        self.center_msg.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.center_msg.hide()
         self._nav_combo_floor = 200
         self._nav_combo_cap = 520
         self._compact = False
@@ -209,9 +218,37 @@ class PageNav(QWidget):
         self._active = set()
         self.btn_test.setChecked(True)
 
+    def set_center_message(self, text):
+        """导航条正中间显示全局提示(更新下载进度等); 空字符串 = 隐藏。"""
+        text = str(text or "")
+        self.center_msg.setText(text)
+        if not text:
+            self.center_msg.hide()
+            return
+        self._place_center_msg()
+
+    def _place_center_msg(self):
+        """把提示居中放在导航条空闲区(不压住标签页/右侧连接控件)。"""
+        if not self.center_msg.text():
+            return
+        self.center_msg.adjustSize()
+        w = self.center_msg.width()
+        left = self.btn_ai.geometry().right() + 12
+        right_widget = getattr(self, "_right_block", None)
+        right = (right_widget.geometry().left() - 12
+                 if right_widget is not None else self.width())
+        if right - w < left:
+            self.center_msg.hide()      # 太窄放不下, 不硬塞
+            return
+        x = (self.width() - w) // 2
+        x = max(left, min(x, right - w))
+        self.center_msg.move(x, (self.height() - self.center_msg.height()) // 2)
+        self.center_msg.show()
+        self.center_msg.raise_()
+
     def set_active(self, name):
         btn = {"device": self.btn_device, "endurance": self.btn_endurance,
-               "loop": self.btn_loop,
+               "loop": self.btn_loop, "reloc": self.btn_reloc,
                "fault": self.btn_fault, "ai": self.btn_ai}.get(
                    name, self.btn_test)
         btn.setChecked(True)
@@ -260,6 +297,7 @@ class PageNav(QWidget):
             self._nav_combo_floor = 130 if compact else 200
             self._nav_combo_cap = 260 if compact else 520
         self.fit_robot_combo()
+        self._place_center_msg()
 
     def fit_robot_combo(self):
         """输入框只按 IP 定宽(选中后只显示 IP); 下拉弹层仍按最长项放宽。
@@ -327,17 +365,57 @@ def bind_robot_ip(window, device):
         QTimer.singleShot(900, lambda: auto_connect_robot(window, device))
 
 
+def _combo_ips(window):
+    """下拉/已知设备里的机器人 IP(首选 IP 被占用时按顺序换一台)。"""
+    out = []
+    combo = getattr(window, "robot_ip_combo", None)
+    if combo is None:
+        return out
+    for i in range(combo.count()):
+        ip = str(combo.itemData(i) or "").strip()
+        if not ip:
+            m = re.search(r"(\d{1,3}(?:\.\d{1,3}){3})", combo.itemText(i))
+            ip = m.group(1) if m else ""
+        if ip and ip not in out:
+            out.append(ip)
+    return out
+
+
 def auto_connect_robot(window, device):
+    """启动自动连接; 首选 IP 被另一个实例占用时自动换一台空闲设备(用户 2026-12-01)。"""
     if device.connected or device.connecting or getattr(window, "_robot_auto_connecting", False):
         return
-    ip = device._selected_ip()
-    if not ip:
+    from gui import device_lock
+    first = str(device._selected_ip() or "").strip()
+    if not first:
         return
-    window._robot_auto_connecting = True
-    try:
-        select_robot_ip(window, device, warn=False)
-    finally:
-        window._robot_auto_connecting = False
+    if device_lock.acquire(first):
+        window._device_lock_ip = first
+        window._robot_auto_connecting = True
+        try:
+            select_robot_ip(window, device, warn=False)
+        finally:
+            window._robot_auto_connecting = False
+        return
+    # 首选 IP 已被另一个工具实例连接(重复 IP): 自动换一个空闲设备
+    for ip in _combo_ips(window):
+        if ip == first:
+            continue
+        if device_lock.acquire(ip):
+            window._device_lock_ip = ip
+            combo = getattr(window, "robot_ip_combo", None)
+            if combo is not None:
+                combo.setEditText(ip)
+            window._set_status(
+                f"{first} 已被另一个工具实例连接，自动改用 {ip}")
+            window._robot_auto_connecting = True
+            try:
+                select_robot_ip(window, device, warn=False)
+            finally:
+                window._robot_auto_connecting = False
+            return
+    window._set_status(
+        f"{first} 已被另一个工具实例连接，且没有其他空闲设备")
 
 
 def _fit_robot_combo(combo, floor=240, cap=560, extra=72):
@@ -427,6 +505,21 @@ def select_robot_ip(window, device, warn=True):
     # 选中后输入框只显示 IP(下拉项仍是 型号-SN-IP; 用户 2026-11-27)
     if combo.isEditable() and combo.currentText().strip() != ip:
         combo.setEditText(ip)
+    # ★ 按机器人 IP 加跨进程锁(用户 2026-12-01): 支持两台设备各开一个实例;
+    #   同一台机器人被两个实例同时连接会争用 SDK, 直接拦住并提示。
+    from gui import device_lock
+    active = getattr(window, "_device_lock_ip", "")
+    if active and active != ip:
+        device_lock.release(active)
+        window._device_lock_ip = ""
+    if not device_lock.acquire(ip):
+        QMessageBox.warning(
+            window, "设备已被占用",
+            f"扫地机 {ip} 正在被另一个工具实例连接。\n\n"
+            "同一台机器人同时连接多个实例会导致连接慢、推流中断。\n"
+            "请关闭另一个窗口，或换一台设备。")
+        return
+    window._device_lock_ip = ip
     started = device.connect_to(ip)
     if started:
         # 后台连接：已连着就提示已连接，否则先提示"正在连接"，结果由 connect_finished 更新
@@ -443,10 +536,13 @@ def install_pages(window, test_page):
     device = DevicePage(parent=window)
     endurance_page = EndurancePage(device=device, parent=window)
     loop_page = LoopCleanPage(device=device, parent=window)
+    reloc_page = RelocationPage(device=device, parent=window)
     window.installEventFilter(
         EnduranceCloseFilter(endurance_page, parent=window))
     window.installEventFilter(
         LoopCloseFilter(loop_page, parent=window))
+    window.installEventFilter(
+        RelocCloseFilter(reloc_page, parent=window))
     fault_page = device.fault_page
     ai_page = AiConfigPage(parent=window)
     stack = QStackedWidget()
@@ -454,12 +550,13 @@ def install_pages(window, test_page):
     stack.addWidget(device)
     stack.addWidget(endurance_page)
     stack.addWidget(loop_page)
+    stack.addWidget(reloc_page)
     stack.addWidget(fault_page)
     stack.addWidget(ai_page)
     nav = PageNav()
     window.nav = nav
     pages = {"test": 0, "device": 1, "endurance": 2, "loop": 3,
-             "fault": 4, "ai": 5}
+             "reloc": 4, "fault": 5, "ai": 6}
 
     def show(name):
         idx = pages.get(name, 0)
@@ -476,6 +573,7 @@ def install_pages(window, test_page):
     nav.btn_device.clicked.connect(lambda: show("device"))
     nav.btn_endurance.clicked.connect(lambda: show("endurance"))
     nav.btn_loop.clicked.connect(lambda: show("loop"))
+    nav.btn_reloc.clicked.connect(lambda: show("reloc"))
     nav.btn_fault.clicked.connect(lambda: show("fault"))
     nav.btn_ai.clicked.connect(lambda: show("ai"))
     device.connectionChanged.connect(nav.set_device)
@@ -485,6 +583,8 @@ def install_pages(window, test_page):
         lambda running: nav.set_running(running, "endurance"))
     loop_page.runningChanged.connect(
         lambda running: nav.set_running(running, "loop"))
+    reloc_page.runningChanged.connect(
+        lambda running: nav.set_running(running, "reloc"))
     # 灯显语音测试的「批量测试」也点亮同一个运行指示灯
     device.runningChanged.connect(
         lambda running: nav.set_running(running, "fault"))
@@ -492,6 +592,7 @@ def install_pages(window, test_page):
     window.device_page = device
     window.endurance_page = endurance_page
     window.loop_page = loop_page
+    window.reloc_page = reloc_page
     window.fault_page = fault_page
     window.ai_page = ai_page
     window.pages = stack

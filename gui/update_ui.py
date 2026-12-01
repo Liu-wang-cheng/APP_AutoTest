@@ -40,6 +40,20 @@ def update_message(parent, heading, body="", kind="info", buttons=None,
     parent.activateWindow()
     box.raise_()
     box.activateWindow()
+    # ★ 居中到屏幕正中间(用户 2026-12-01: 更新弹窗原来跑到左上角)。
+    #   QMessageBox 自己按父窗口定位, 父窗口最大化/被移动时会被 Qt 夹到
+    #   屏幕左上角; 弹窗显示后再移动一次, 用屏幕可用区域居中。
+    from PySide6.QtCore import QTimer
+
+    def _center():
+        scr = box.screen()
+        if scr is None:
+            return
+        geo = box.frameGeometry()
+        geo.moveCenter(scr.availableGeometry().center())
+        box.move(geo.topLeft())
+
+    QTimer.singleShot(0, _center)
     box.exec()
     clicked = box.clickedButton()
     for b, t in zip(made, texts):

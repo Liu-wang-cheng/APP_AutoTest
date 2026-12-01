@@ -19,7 +19,6 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QDialog,
                                QTableWidget, QTableWidgetItem,
                                QVBoxLayout, QWidget)
 
-from core.apos.map_data import fetch_map
 from core.endurance import (DEFAULT_COMBOS, _acquire_lock, _release_lock,
                             run_endurance_suite)
 from core.driver import BASE_DIR, REPORT_SUBDIRS
@@ -61,19 +60,26 @@ class EnduranceWorker(QThread):
         lock = None
         peer_paused = False
         try:
-            lock = _acquire_lock()
-            # 同机双推流会互相挤掉订阅：运行期间让设备参数页暂停推送
+            lock = _acquire_lock(self._ip)
+            # ★ 统一设备通道(用户 2026-12-01): 设备页推送流活着就直接复用,
+            #   不再暂停/另开 libapos 会话; 没有共享流时才暂停设备页并自建。
+            # 测试期间挂起设备页服务(只停它的轮询/看门狗, 不断流), 避免两边
+            # 抢同一条推送会话; 推流活着就复用同一个句柄, 不另开会话。
             if self._peer is not None:
                 try:
                     peer_paused = bool(self._peer.pause_param_stream())
                 except Exception:
                     peer_paused = False
+            shared = self._stream
+            use_stream = (shared if (shared is not None
+                                     and getattr(shared, "running", False))
+                          else None)
             entries, base, report = run_endurance_suite(
                 self._ip, combos=self._combos, log_fn=self.log_line.emit,
                 stop_event=self._stop, on_state=self.state.emit,
                 low_battery=self._low,
                 sample_interval=self._interval,
-                stream=self._stream)
+                stream=use_stream)
             ok = bool(entries) and all(e.get("completed") for e in entries)
             done = sum(1 for e in entries if e.get("completed"))
             msg = "完成 %d/%d 个组合" % (done, len(entries))
@@ -352,7 +358,7 @@ class EndurancePage(MapCacheMixin, QWidget):
 
         area_edit = QLineEdit(rooms_text(area_ids))
         area_edit.setPlaceholderText("如 1,2")
-        area_edit.setToolTip("选区清扫时必填：房间 ID，逗号分隔")
+        area_edit.setToolTip("点「选择清扫区域」在地图上选择房间")
         zone_list = parse_zones(zones)
         area_edit.setProperty("zones", zone_list)
         area_edit.setProperty("rooms_text", rooms_text(area_ids))
@@ -379,7 +385,8 @@ class EndurancePage(MapCacheMixin, QWidget):
             ctype = t.currentData()
             a.setEnabled(True)
             cell.pick_btn.setEnabled(ctype in ("rooms", "zones", "point"))
-            a.setReadOnly(ctype != "rooms")
+            # 选区/划区/定点都只能从地图选择, 不允许手动输入(用户 2026-12-01)
+            a.setReadOnly(True)
             if ctype == "zones":
                 a.setPlaceholderText("点「选择清扫区域」画区域")
                 show_zones(a, a.property("zones") or [])
@@ -387,7 +394,7 @@ class EndurancePage(MapCacheMixin, QWidget):
                 a.setPlaceholderText("点「选择清扫区域」选位置")
                 a.setText(point_text(a.property("point")))
             elif ctype == "rooms":
-                a.setPlaceholderText("如 1,2")
+                a.setPlaceholderText("点「选择清扫区域」选择房间")
                 a.setText(a.property("rooms_text") or "")
             else:
                 a.setText("全图清扫")        # 全局清扫: 区域固定是全图
@@ -601,29 +608,26 @@ class EndurancePage(MapCacheMixin, QWidget):
             QMessageBox.warning(self, "未填写 IP",
                                 "请先在右上角选择扫地机 IP。")
             return
+        if self._map_waiters.get(ip):
+            return                     # 正在后台读地图: 忽略重复点击
         QApplication.setOverrideCursor(Qt.WaitCursor)
-        data = self._wait_cached_map(ip)
-        if (data is None and self._map_thread is not None
-                and self._map_thread.isRunning()):
-            # 预取还在跑: 不能再开一条读取(并发读取会把机器人卡死)
+
+        def _open(data):
             QApplication.restoreOverrideCursor()
-            QMessageBox.information(
-                self, "地图读取中",
-                "正在读取机器人地图，请稍候再点一次。")
-            return
-        try:
-            if data is None:
-                data = fetch_map(ip, timeout=5.0, attempts=1)
-                self._map_cache[ip] = (time.time(), data)
-        except Exception as e:
+            self._open_area_dialog(cell, ctype, data)
+
+        def _fail(msg):
             QApplication.restoreOverrideCursor()
             QMessageBox.warning(
                 self, "读取地图失败",
-                "无法读取机器人地图：%s\n\n地图优先走 APOS 读取，失败时会"
+                "无法读取机器人地图：%s。地图优先走 APOS 读取，失败时会"
                 "回退 SSH(22 端口)；两条通道都读不到时请确认 APOS 连接正常、"
-                "机器人 22 端口可连，或重启机器人后再试。" % e)
-            return
-        QApplication.restoreOverrideCursor()
+                "机器人 22 端口可连，或重启机器人后再试。" % msg)
+
+        # 非阻塞: 没缓存时后台读, 读完自动弹地图选择框(界面不再假死)
+        self.request_map(ip, _open, _fail)
+
+    def _open_area_dialog(self, cell, ctype, data):
         edit = cell.edit
         init_rooms, init_zones, init_point = [], [], None
         if ctype == "rooms":
@@ -638,15 +642,16 @@ class EndurancePage(MapCacheMixin, QWidget):
                                 point=init_point)
         if dlg.exec() != QDialog.Accepted:
             return
-        if ctype == "rooms" and dlg.rooms:
+        # ★ 确定即回填(包括空选择 = 用户点「清空选择」后确认, 要清掉该行)
+        if ctype == "rooms":
             text = rooms_text(dlg.rooms)
             edit.setProperty("rooms_text", text)
             edit.setText(text)
-        elif ctype == "zones" and dlg.zones:
+        elif ctype == "zones":
             edit.setProperty("zones", parse_zones(dlg.zones))
             show_zones(edit, dlg.zones)
-        elif ctype == "point" and dlg.point:
-            edit.setProperty("point", list(dlg.point))
+        else:
+            edit.setProperty("point", list(dlg.point) if dlg.point else None)
             edit.setText(point_text(dlg.point))
         self._save_settings()
 

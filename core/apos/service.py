@@ -518,15 +518,34 @@ class ParamService:
             log.info(f"[控制] 回充失败: {e}")
             return False
 
+    def _clean_app_status(self):
+        """读当前清扫任务状态(取不到返回空串)。"""
+        try:
+            v = self.stream.values().get("/CleanTask/CleanAppStatus")
+        except Exception:
+            return ""
+        if isinstance(v, dict):
+            return str(v.get("CleanAppStatus") or "")
+        return str(v or "")
+
     def stop_clean(self):
-        """停止清扫（不回充）。"""
+        """停止清扫（不回充）。
+
+        ★ 真机 2026-11-30 实测:
+          - 运行态(work_status_area_clean)认 `app_sweeper_stop_clean`;
+          - 暂停态(work_status_pause)只认不带前缀的 `stop_clean`;
+          - 暂停态下如果先发 app_sweeper_stop_clean, 紧跟着的 stop_clean
+            会被吞掉(任务一直停在 pause)。所以按当前状态只发一个事件,
+            调用方用 _stop_clean_idle 兜底重试另一个。
+        """
         if not self._stream_ready():
             return False
+        status = self._clean_app_status().lower()
+        event = "stop_clean" if "pause" in status else "app_sweeper_stop_clean"
         try:
-            return self.stream.post_event("/event/task_manager",
-                                          "stop_clean") >= 0
+            return self.stream.post_event("/event/task_manager", event) >= 0
         except Exception as e:
-            log.info(f"[控制] 停止清扫失败: {e}")
+            log.info(f"[控制] 停止清扫失败({event}): {e}")
             return False
 
     # ── 调试控制（底盘/任务模式、滚筒伸缩电机） ──

@@ -1056,12 +1056,13 @@ def apply_update_and_restart(win):
     if getattr(win, "worker", None):
         win._update_message(
             "现在不能重启更新",
-            "用例正在执行中。等这一轮跑完，再点工具栏的「检查更新」重新操作即可。",
+            "用例正在执行中。等这一轮跑完、重启程序后会重新提示更新。",
             kind="warn")
         return
     bat = getattr(win, "_update_bat_path", "")
     if not bat or not os.path.exists(bat):
-        win._update_message("更新失败", "替换脚本不存在，请重新检查更新。",
+        win._update_message("更新失败",
+                            "替换脚本不存在，请重启程序后重试（启动时会自动检查更新）。",
                             kind="error")
         return
     # ★ 留痕: 这行之后本进程会 os._exit(0)(静默退出) —— 有这行才说明是**更新重启**,

@@ -485,7 +485,7 @@ def test_main_window_top_nav(qapp, monkeypatch, tmp_path):
     monkeypatch.setattr(mw, "CASES_DIR", str(tmp_path / "Test_cases"), raising=False)
     w = mw.MainWindow()
     try:
-        assert w.pages.count() == 6
+        assert w.pages.count() == 7
         # 默认打开自动化测试页
         assert w.pages.currentWidget() is w.test_page
         assert hasattr(w, "robot_ip_combo")
@@ -495,6 +495,8 @@ def test_main_window_top_nav(qapp, monkeypatch, tmp_path):
         assert w.pages.currentWidget() is w.endurance_page
         w._show_page("loop")
         assert w.pages.currentWidget() is w.loop_page
+        w._show_page("reloc")
+        assert w.pages.currentWidget() is w.reloc_page
         w._show_page("fault")
         assert w.pages.currentWidget() is w.fault_page
         w._show_page("ai")
@@ -1160,7 +1162,7 @@ def test_toolbar_left_and_right_groups(qapp, monkeypatch, tmp_path):
         bar = w.test_page.layout().itemAt(0).widget()
         assert w.new_btn.x() < 40, "新建应在最左"
         assert w.save_btn.x() + w.save_btn.width() < bar.width() // 3
-        right = w.update_btn.x() + w.update_btn.width()
+        right = w.stop_btn.x() + w.stop_btn.width()
         assert right >= bar.width() - 24, "检查更新应贴右"
         assert w.fault_btn.x() > w.save_btn.x() + w.save_btn.width() + 60
     finally:
@@ -3620,7 +3622,7 @@ def test_loop_clean_pick_area_fills_row_by_type(qapp, monkeypatch, tmp_path):
         bytes([127] * 12),
         b'{"width":4,"height":3,"resolution":0.05,'
         b'"x_min":0.0,"y_min":0.0}', b"")
-    monkeypatch.setattr(L, "fetch_map", lambda ip, **kw: data)
+    import time as _time
 
     class FakeDlg(L.MapSelectorDialog):
         modes = []
@@ -3643,6 +3645,8 @@ def test_loop_clean_pick_area_fills_row_by_type(qapp, monkeypatch, tmp_path):
     st = QSettings(str(tmp_path / "pick.ini"), QSettings.IniFormat)
     p = L.LoopCleanPage(settings=st)
     p.settings.setValue("apos/last_ip", "192.168.10.9")
+    # 选择区域改为非阻塞取图: 预置缓存即可同步打开选择框(不连真机)
+    p._map_cache["192.168.10.9"] = (_time.time(), data)
     p._add_row("sweepOnly", 1, 0, checked=True, clean_type="rooms")
     row = p.table.rowCount() - 1
 
@@ -3853,3 +3857,40 @@ def test_manual_disconnect_cancels_auto_relink(page):
     page._relink_left = 3
     page.disconnect_device()          # 非自动 → 清零
     assert page._relink_left == 0
+
+
+def test_loop_pick_area_clears_row_after_clear_and_confirm(qapp, monkeypatch,
+                                                           tmp_path):
+    """弹窗里「清空选择」后确定: 组合行的选区要被清空(用户 2026-12-01)。"""
+    from PySide6.QtWidgets import QDialog
+    import time as _time
+    import gui.loop_clean_page as L
+    from core.apos.map_data import parse_map_files
+
+    data = parse_map_files(
+        bytes([127] * 12),
+        b'{"width":4,"height":3,"resolution":0.05,'
+        b'"x_min":0.0,"y_min":0.0}', b"")
+
+    class FakeDlg(L.MapSelectorDialog):
+        def __init__(self, map_data, parent=None, mode=None, rooms=None,
+                     zones=None, point=None):
+            super().__init__(map_data, parent, mode, rooms, zones, point)
+            self.rooms, self.zones, self.point = [], [], None
+
+        def exec(self):
+            return QDialog.Accepted
+
+    monkeypatch.setattr(L, "MapSelectorDialog", FakeDlg)
+    st = QSettings(str(tmp_path / "clear.ini"), QSettings.IniFormat)
+    p = L.LoopCleanPage(settings=st)
+    p.settings.setValue("apos/last_ip", "192.168.10.9")
+    p._map_cache["192.168.10.9"] = (_time.time(), data)
+    p._add_row("sweepOnly", 1, 0, checked=True, clean_type="rooms")
+    row = p.table.rowCount() - 1
+    cell = p.table.cellWidget(row, 5)
+    cell.edit.setProperty("rooms_text", "房间2")
+    cell.edit.setText("房间2")
+    p._pick_area(cell)
+    assert p._row_values(row)[5] == ""
+    assert p._row_zones(row) == [] and p._row_point(row) == []

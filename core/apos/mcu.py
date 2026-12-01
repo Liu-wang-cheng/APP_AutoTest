@@ -34,6 +34,7 @@
 32 位位图字段暂未解码，先不采集。
 """
 import collections
+import queue
 import re
 import struct
 import threading
@@ -109,13 +110,19 @@ class McuStream:
         #: 设备日志行(类型 1001 文本帧): [(ts, line)]，故障模拟验证语音/灯显用
         #: 机器人网络/状态切换时会瞬间刷大量日志, 队列太小会把事件行挤掉
         #: (表现为"设备播报了但工具未捕获", 用户 2026-11-17)。
-        self._log_lines = collections.deque(maxlen=20000)
+        self._log_lines = collections.deque(maxlen=100000)
+        self._last_rx = 0.0
         # 文本帧是按字节流切块的, 一帧往往从一行中间开始; 这里拼回完整行,
         # 否则界面上会出现 ":5:11.103/SW D/..." 这种缺了开头时间的日志
         self._log_pending = ""
         self._log_synced = False
         self._thread = None
         self._ip = ""
+        #: 跨线程控制码队列: ZMQ 套接字只能由创建它的线程使用, 外部只能投递
+        self._ctrl_q = queue.Queue()
+        #: 接收线程套接字是否打开(供 start() 同步返回真实结果)
+        self._ready = threading.Event()
+        self._open_ok = False
 
     # ── 生命周期 ──
     @property
@@ -125,12 +132,30 @@ class McuStream:
     def start(self, ip):
         self.stop()
         try:
-            import zmq
+            from importlib.util import find_spec
+            if find_spec("zmq") is None:
+                raise ImportError("未安装 pyzmq")
         except Exception as e:      # 没装 pyzmq 时静默降级
             log.info(f"[MCU] 不可用(缺少 pyzmq): {e}")
             return False
         self._ip = str(ip)
+        # ★ 套接字在接收线程里创建/关闭(ZMQ 不允许跨线程使用, 用户 2026-12-01)
+        self._stop.clear()
+        self._ready.clear()
+        self._open_ok = False
+        self._thread = threading.Thread(target=self._loop, daemon=True,
+                                        name="mcu-stream")
+        self._thread.start()
+        if not self._ready.wait(3.0) or not self._open_ok:
+            self.stop()
+            return False
+        log.info(f"[MCU] 已订阅调试流: {self._ip}:{PORT}"
+                 f"（已发送唤醒帧 {self._ip}:{CTRL_PORT}）")
+        return True
+
+    def _open_sockets(self):
         try:
+            import zmq
             ctx = zmq.Context.instance()
             sub = ctx.socket(zmq.SUB)
             sub.setsockopt(zmq.SUBSCRIBE, b"")
@@ -153,43 +178,11 @@ class McuStream:
             return False
         self._sub = sub
         self._ctrl = ctrl
-        self._stop.clear()
+        self._last_rx = time.time()
         self._send_heartbeat()
-        self._thread = threading.Thread(target=self._loop, daemon=True,
-                                        name="mcu-stream")
-        self._thread.start()
-        log.info(f"[MCU] 已订阅调试流: {self._ip}:{PORT}"
-                 f"（已发送唤醒帧 {self._ip}:{CTRL_PORT}）")
         return True
 
-    def send_control_code(self, code):
-        """发一条厂商控制码(7813): 如 CMD_CLEAR_STATUS 清除状态。"""
-        ctrl = self._ctrl
-        if ctrl is None:
-            return False
-        try:
-            ctrl.send(control_frame(payload=struct.pack("<ii", 2, int(code))))
-            return True
-        except Exception as e:
-            log.debug(f"[MCU] 控制码发送失败 {code}: {e}")
-            return False
-
-    def _send_heartbeat(self):
-        ctrl = self._ctrl
-        if ctrl is None:
-            return
-        try:
-            ctrl.send(control_frame())
-            self._hb_at = time.time()
-        except Exception as e:
-            log.debug(f"[MCU] 调试流心跳失败: {e}")
-
-    def stop(self):
-        self._stop.set()
-        t = self._thread
-        self._thread = None
-        if t and t.is_alive():
-            t.join(1.0)
+    def _close_sockets(self):
         sub, self._sub = self._sub, None
         if sub is not None:
             try:
@@ -202,6 +195,44 @@ class McuStream:
                 ctrl.close(0)
             except Exception:
                 pass
+
+    def send_control_code(self, code):
+        """发一条厂商控制码(7813): 如 CMD_CLEAR_STATUS 清除状态。
+
+        ★ 只投递到队列, 由接收线程实际发送 —— ZMQ 套接字不能跨线程使用。
+        流没在跑时返回 False(不会真的发出), 避免界面误报"已发送成功"。
+        """
+        if not self.running:
+            return False
+        self._ctrl_q.put(struct.pack("<ii", 2, int(code)))
+        return True
+
+    def _send_frame(self, payload=b""):
+        ctrl = self._ctrl
+        if ctrl is None:
+            return False
+        try:
+            ctrl.send(control_frame(payload=payload))
+            return True
+        except Exception as e:
+            log.debug(f"[MCU] 控制帧发送失败: {e}")
+            return False
+
+    def _send_heartbeat(self):
+        if self._send_frame():
+            self._hb_at = time.time()
+
+    def stop(self):
+        """停流: 只置停止标志, 套接字由接收线程自己关闭。
+
+        ★ 以前在调用线程 close 套接字, 而接收线程可能正在 recv/send ——
+          libzmq 套接字不允许跨线程操作, 会直接原生崩溃(2026-12-01 审查)。
+        """
+        self._stop.set()
+        t = self._thread
+        self._thread = None
+        if t and t.is_alive():
+            t.join(2.0)             # recv 有 500ms 超时, 正常很快退出
         with self._lock:
             self._values.clear()
             self._last_event = 0.0
@@ -230,16 +261,47 @@ class McuStream:
 
     # ── 内部 ──
     def _loop(self):
+        self._open_ok = self._open_sockets()
+        self._ready.set()
+        if not self._open_ok:
+            return
+        try:
+            self._loop_body()
+        finally:
+            self._close_sockets()       # 只在本线程关套接字
+
+    def _loop_body(self):
         while not self._stop.is_set():
+            try:
+                while True:
+                    self._send_frame(self._ctrl_q.get_nowait())
+            except queue.Empty:
+                pass
             if time.time() - self._hb_at >= HEARTBEAT_SECONDS:
                 self._send_heartbeat()          # 保活：否则机器人会停推
             sub = self._sub
             if sub is None:
-                return
+                # ★ 重连失败后 _sub 为空: 继续在本线程里尝试重建, 不要退出,
+                #   否则接收线程悄悄结束, 之后 log_since() 永远收不到新日志
+                #   (重定位测试中途失效)。只有 _stop 置位才让外层循环退出。
+                if self._open_sockets():
+                    log.info("[MCU] 调试流已重连")
+                else:
+                    time.sleep(1)
+                continue
             try:
                 frame = sub.recv()
             except Exception:
+                # 超过 10 秒没有新帧：调试流可能被机器人/代理断开，
+                # 或者被其它订阅者挤掉 —— 重建 SUB 并重新发心跳。
+                if self._last_rx and time.time() - self._last_rx > 10:
+                    self._close_sockets()
+                    if self._open_sockets():
+                        log.info("[MCU] 调试流无数据, 已重连")
+                    else:
+                        time.sleep(1)
                 continue
+            self._last_rx = time.time()
             try:
                 self._decode(frame)
             except Exception:

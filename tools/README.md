@@ -34,6 +34,7 @@
 | `endurance_suite.py` | 真机: 连续多组合续航(默认仅扫 1~4、扫拖 1+1~4+3), 每个组合等满电, 结束生成汇总 Excel |
 | `endurance_shutdown.py` | 真机: 低电回充→低电关机续航(≤20% 起, 保持回充, 低于 5% 自动关机) |
 | `endurance_report.py` | 离线: 把多个续航 result.json 合并生成 Excel(含每组合电量监测页) |
+| `relocation_report.py` | 离线/自动: 重定位测试结果生成 Excel(汇总/30 点明细) |
 | `loop_report.py` | 离线/自动: 循环清扫结果生成 Excel(汇总/轮次明细/报错明细，样式与其它报告一致) |
 
 续航结果目录（`reports/endurance_*`、`endurance_suite_*`、`shutdown_*` 及根目录的

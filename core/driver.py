@@ -62,8 +62,25 @@ REPORT_SUBDIRS = {
     "endurance": "续航测试报告",
     "fault": "灯显语音测试报告",
     "loop": "循环清扫",
+    "reloc": "重定位测试报告",
     "log": "log",
 }
+
+
+def unique_path(path):
+    """同名路径已存在时追加 _2/_3…(多开时两个实例同时生成报告不互相覆盖)。
+
+    报告目录/文件名都带秒级时间戳, 两个实例在同一秒开始测试会撞名;
+    这里只对**自动生成**的路径生效(显式传入的 out_dir 保持原样)。
+    """
+    if not os.path.exists(path):
+        return path
+    root, ext = os.path.splitext(path)
+    for n in range(2, 1000):
+        cand = "%s_%d%s" % (root, n, ext)
+        if not os.path.exists(cand):
+            return cand
+    return "%s_%d%s" % (root, os.getpid(), ext)
 
 
 def atomic_write(path, text, newline=""):

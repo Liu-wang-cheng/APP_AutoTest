@@ -21,7 +21,8 @@ from core.apos.faults import event_name, is_fault_event
 from core.apos.mcu import McuStream
 from core.apos.service import ParamService
 from core.apos.stream import UploadStream
-from core.driver import BASE_DIR, REPORT_SUBDIRS, split_texts
+from core.driver import (BASE_DIR, REPORT_SUBDIRS, split_texts,
+                         unique_path)
 from core.logger import get_logger
 
 log = get_logger()
@@ -192,36 +193,58 @@ def _pid_alive(pid):
         return False
 
 
-def _acquire_lock():
-    """单实例锁：后台启动器可能把同一命令跑两份，两个 APOS 客户端会互相打架。"""
+#: fd -> 锁文件路径(释放时用; 锁按机器人 IP 区分)
+_HELD_LOCKS = {}
+
+
+def _lock_path(ip=""):
+    """测试互斥锁路径: 按机器人 IP 分开, 不同设备可并行跑测试(用户 2026-12-01)。"""
+    ip = str(ip or "").strip()
+    if not ip:
+        return _LOCK_PATH
+    safe = re.sub(r"[^0-9A-Za-z._-]", "_", ip)
+    return os.path.join(os.path.dirname(_LOCK_PATH),
+                        "autotest_%s.lock" % safe)
+
+
+def _acquire_lock(ip=""):
+    """测试互斥锁(按机器人 IP): 同一台机器人同时只允许一个测试控制。
+
+    ip 为空时退回旧的全局锁(命令行脚本兼容)。
+    """
+    path = _lock_path(ip)
+    name = ("机器人 %s" % ip) if ip else "设备"
     for _ in range(3):
         try:
-            fd = os.open(_LOCK_PATH, os.O_CREAT | os.O_EXCL | os.O_RDWR)
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR)
             os.write(fd, str(os.getpid()).encode("ascii"))
+            _HELD_LOCKS[fd] = path
             return fd
         except FileExistsError:
             pid = 0
             try:
-                pid = int(open(_LOCK_PATH, encoding="ascii").read().strip())
+                pid = int(open(path, encoding="ascii").read().strip())
             except Exception:
                 pass
             if pid and _pid_alive(pid):
                 raise RuntimeError(
-                    "已有续航测试在运行（PID %d），禁止并发控制机器人" % pid)
+                    "%s已有测试在运行（PID %d），禁止并发控制同一台设备"
+                    % (name, pid))
             try:
-                os.remove(_LOCK_PATH)
+                os.remove(path)
             except OSError:
                 pass
-    raise RuntimeError("无法获取续航测试锁: %s" % _LOCK_PATH)
+    raise RuntimeError("无法获取测试锁: %s" % path)
 
 
 def _release_lock(fd):
+    path = _HELD_LOCKS.pop(fd, _LOCK_PATH)
     try:
         os.close(fd)
     except Exception:
         pass
     try:
-        os.remove(_LOCK_PATH)
+        os.remove(path)
     except OSError:
         pass
 
@@ -572,7 +595,10 @@ def run_shutdown_endurance(ip, low_battery=20, shutdown_battery=SHUTDOWN_BATTERY
     充电器）会提前结束并标记未完成。
     """
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    base = _abs_out_dir(out_dir or os.path.join("reports", REPORT_SUBDIRS["endurance"], "shutdown_%s" % stamp))
+    base = (_abs_out_dir(out_dir) if out_dir else
+            unique_path(_abs_out_dir(os.path.join(
+                "reports", REPORT_SUBDIRS["endurance"],
+                "shutdown_%s" % stamp))))
     os.makedirs(base, exist_ok=True)
     csv_path = os.path.join(base, SAMPLES_NAME)
     run_log = os.path.join(base, "run.log")
@@ -800,7 +826,10 @@ def run_endurance_suite(ip, combos=None, out_dir=None, stop_on_fail=False,
     suite_deadline = time.time() + suite_total_timeout(max_duration,
                                                        len(combos))
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    base = _abs_out_dir(out_dir or os.path.join("reports", REPORT_SUBDIRS["endurance"], "endurance_suite_%s" % stamp))
+    base = (_abs_out_dir(out_dir) if out_dir else
+            unique_path(_abs_out_dir(os.path.join(
+                "reports", REPORT_SUBDIRS["endurance"],
+                "endurance_suite_%s" % stamp))))
     os.makedirs(base, exist_ok=True)
     suite_log = os.path.join(base, "suite.log")
 
@@ -1148,7 +1177,10 @@ def run_endurance(ip, mode="sweepOnly", fan_level=4, water_level=0,
     on_state:   callable(dict)，约每秒回调一次实时状态。
     """
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    base = _abs_out_dir(out_dir or os.path.join("reports", REPORT_SUBDIRS["endurance"], "endurance_%s" % stamp))
+    base = (_abs_out_dir(out_dir) if out_dir else
+            unique_path(_abs_out_dir(os.path.join(
+                "reports", REPORT_SUBDIRS["endurance"],
+                "endurance_%s" % stamp))))
     os.makedirs(base, exist_ok=True)
     csv_path = os.path.join(base, SAMPLES_NAME)
     run_log = os.path.join(base, "run.log")

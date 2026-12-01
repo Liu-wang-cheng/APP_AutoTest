@@ -3687,46 +3687,6 @@ def _pump(qapp, pred, timeout=10.0):
     return False
 
 
-def test_check_update_button_really_reaches_updater(win, qapp, monkeypatch):
-    """★ F10: 手动点「检查更新」要真的调到更新器, 并且按钮先灰后亮"""
-    from core import updater
-    seen = {}
-
-    def fake_check(cfg, current=None):
-        seen["n"] = seen.get("n", 0) + 1
-        return updater.CheckResult("up_to_date", "已是最新(测试桩)")
-
-    monkeypatch.setattr(updater, "check_for_update", fake_check)
-    dialogs = []
-    monkeypatch.setattr(
-        mw.MainWindow, "_update_message",
-        lambda self, h, b="", kind="info", buttons=None, default=0:
-        dialogs.append((h, kind)) or list(buttons or ["知道了"])[default])
-    win._allow_real_check = True          # 解开 conftest 的护栏
-
-    win.on_check_update()
-    assert win.update_btn.isEnabled() is False, "检查期间按钮应置灰(用户要求)"
-    assert win._update_thread is not None, "没有真的建检查线程"
-    assert win._update_thread.wait(15000), "检查线程没结束"
-    assert _pump(qapp, lambda: win.update_btn.isEnabled()), \
-        "检查结束后按钮没有恢复 —— 用户再也点不动了"
-    assert seen.get("n") == 1, f"更新器没被调到: {seen}"
-    assert dialogs and dialogs[0][0] == "已是最新版本", dialogs
-
-
-def test_check_update_button_recovers_when_thread_cannot_start(win, monkeypatch):
-    """★ F5: 发起检查时抛异常(配置瞬时读不到/企业加密文件未解密完)必须把按钮点亮
-    回去 —— 原来只有回调才恢复按钮, 线程没起来就没有回调, 按钮永久置灰。"""
-    def boom(*a, **k):
-        raise RuntimeError("模拟: 配置瞬时读不到")
-
-    monkeypatch.setattr(mw, "UpdateCheckThread", boom)
-    win._allow_real_check = True
-    win.on_check_update()
-    assert win.update_btn.isEnabled(), "起不来线程却把按钮永久置灰(只能重启程序)"
-    assert win._update_manual is False, "手动标记没清掉, 下次自动检查会误弹窗"
-
-
 def test_download_progress_log_is_throttled(win, monkeypatch):
     """★ F8: 进度回调每 64KB 一次(208MB ≈ 3300 次), 全写日志会把运行日志冲没"""
     lines = []
@@ -3826,8 +3786,8 @@ def test_backup_cleanup_skips_pending_update(win, tmp_path, monkeypatch):
 def test_update_prompt_appears_when_new_version_found(win, qapp, monkeypatch):
     """★ 发现新版本时必须弹提示(带版本号与「立即更新」按钮)。
 
-    与 test_check_update_button_really_reaches_updater 互补: 那条查的是"已是最新"分支,
-    这条查的是**用户真正会看到的那个弹窗**(有新版本)。
+    走自动检查路径(_check_update_now): 启动后/定时器触发的就是它,
+    弹窗是用户真正会看到的那个(有新版本)。
     """
     from core import updater
     monkeypatch.setattr(updater, "check_for_update",
@@ -3843,7 +3803,7 @@ def test_update_prompt_appears_when_new_version_found(win, qapp, monkeypatch):
 
     monkeypatch.setattr(mw.MainWindow, "_update_message", fake_msg)
     win._allow_real_check = True
-    win.on_check_update()
+    assert win._check_update_now(), "自动检查没启动起来"
     assert win._update_thread.wait(15000)
     assert _pump(qapp, lambda: bool(dialogs)), "没有弹窗"
     head, body, _kind, buttons = dialogs[0]

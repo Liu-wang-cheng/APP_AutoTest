@@ -10,6 +10,7 @@
 import json
 import struct
 import threading
+import time
 
 from core.logger import get_logger
 
@@ -87,6 +88,155 @@ def parse_map_files(raw_map, raw_meta, raw_area, raw_segment=b"",
             "areas": areas, "meta": meta, "charger_pose": charger}
 
 
+def maps_info_path(st, mapid):
+    """从 maps_info.json 取该 mapId 的注册 bkmap 路径。"""
+    for item in maps_info(st).get("maps") or []:
+        if str(item.get("mapId")) == str(mapid):
+            return item.get("bkmapPath") or ""
+    return ""
+
+
+def maps_info(st):
+    """读机器人已保存地图列表 maps_info.json。
+
+    ★ 不能用 read_file(FileStrOp): 它只返回第一行("{"), 解析不出内容;
+      用 read_file_bytes(FileByOffset) 读完整文件。
+    """
+    try:
+        raw = st.read_file_bytes("/userdata/store/maps/maps_info.json",
+                                 timeout_ms=5000, max_bytes=256 * 1024)
+        data = json.loads((raw or b"").decode("utf-8", "replace"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+
+def active_map_id(st):
+    """当前正在使用的地图 ID(GetMapInfo); 与 record 包里的 mapId 不一定相同。
+
+    ★ 定位失败时固件会切到"建图"的临时地图(实测 mapID=1, 400x400),
+      必须用这个接口才能发现, record.tar.gz 可能还是旧图(2026-11-30)。
+    """
+    return str((map_info(st) or {}).get("mapID") or "")
+
+
+def get_map_id(st, map_data=None, retries=3):
+    """读当前 mapID：优先取地图包里的 area_info.json/meta(无需服务)，再问服务。"""
+    areas = (map_data or {}).get("areas") or {}
+    meta = (map_data or {}).get("meta") or {}
+    for src in (areas.get("mapId") if isinstance(areas, dict) else None,
+                meta.get("map_id"), meta.get("mapID")):
+        if src:
+            return str(src)
+    for _ in range(max(1, int(retries))):
+        try:
+            r = st.call_service("/MapData/GetMapInfo", {}, timeout_ms=8000)
+        except Exception:
+            r = {}
+        data = (r or {}).get("data") or {}
+        mi = data.get("Mapinfo") if isinstance(data, dict) else None
+        if isinstance(mi, dict) and mi.get("mapID"):
+            return str(mi["mapID"])
+        time.sleep(1)
+    return ""
+
+
+def map_info(st):
+    """读当前地图信息 Mapinfo dict。"""
+    try:
+        data = st.call_service("/MapData/GetMapInfo", {}, timeout_ms=8000)
+    except Exception:
+        return {}
+    return ((data or {}).get("data") or {}).get("Mapinfo") or {}
+
+
+def read_active_map(st, log=None, need_pack_info=True, require_mapid=True):
+    """读机器人当前活动地图(优先活动地图 bkmap, 回退 record 包)。
+
+    返回 (map_data, mapid, bkmap, can_pack):
+      - map_data: 解析后的地图 dict(含栅格/房间分割图/禁区);
+      - mapid:    地图 ID;
+      - bkmap:    该地图注册的 bkmap 路径(测试中重载地图用);
+      - can_pack: record 包与活动地图一致时可用 SSH 补全分割图。
+
+    ★ 重建地图后 `/userdata/run/record.tar.gz` 可能仍是旧图(实测 2026-11-30),
+      必须优先用活动地图的 bkmap, 不能拿 record 包当原图。
+    ★ 读取效率(用户 2026-12-01): 先读活动地图 bkmap, 读到了就不再读
+      record 包(几百 KB、二十多个分块); need_pack_info=False(只看地图预览)
+      时完全跳过 record 包读取。只有拿不到活动地图时才回退 record 包。
+    """
+    active_id = active_map_id(st)
+    map_data = None
+    bkmap = ""
+    mapid = ""
+    if active_id:
+        candidates = []
+        p = maps_info_path(st, active_id)
+        if p:
+            candidates.append(p)
+        candidates.append("/userdata/store/maps/%s.bkmap" % active_id)
+        candidates.append("/userdata/store/maps/%s/map/%s.bkmap"
+                          % (active_id, active_id))
+        best = None
+        for cand in candidates:
+            try:
+                raw_bk = st.read_file_bytes(cand, timeout_ms=10000)
+            except Exception:
+                continue
+            try:
+                md_bk = parse_map_tar(raw_bk or b"")
+            except Exception:
+                # 该路径的包不完整/格式不同, 换下一个候选
+                continue
+            if not (md_bk.get("width") and md_bk.get("segment")):
+                continue
+            has_forbid = bool((md_bk.get("areas") or {}).get(
+                "forbidAreaValue"))
+            if best is None:
+                best = (md_bk, cand)
+            if has_forbid:
+                # 优先带禁区的完整面积数据, 否则采样可能落到禁区里
+                best = (md_bk, cand)
+                break
+        if best is not None:
+            map_data, bkmap = best
+            mapid = active_id
+            if log:
+                log("[准备] 使用活动地图 %s 的 bkmap(%sx%s, 禁区%s)"
+                    % (mapid, map_data.get("width"), map_data.get("height"),
+                       "有" if (map_data.get("areas") or {}).get(
+                           "forbidAreaValue") else "无"))
+    record_md = {}
+    record_id = ""
+    if map_data is None or need_pack_info:
+        raw = st.read_file_bytes(MAP_TAR_PATH, timeout_ms=8000)
+        if raw:
+            try:
+                record_md = parse_map_tar(raw)
+                record_id = get_map_id(st, record_md)
+            except Exception:
+                # record 包可能是不完整的旧包/新格式包; 活动地图 bkmap 优先
+                record_md = {}
+                record_id = ""
+    can_pack = False
+    if map_data is None:
+        if not record_md.get("width"):
+            raise RuntimeError(
+                "无法解析当前地图: record 包不完整且活动地图 bkmap 读取失败")
+        map_data = record_md
+        mapid = record_id
+        bkmap = "/userdata/store/maps/%s/map/%s.bkmap" % (mapid, mapid)
+        can_pack = True
+    else:
+        # record 包与活动地图一致时才允许 SSH 补充打包
+        can_pack = bool(record_id) and str(record_id) == str(mapid)
+    if not mapid and require_mapid:
+        raise RuntimeError("读取当前地图 mapID 失败，无法重载地图")
+    return map_data, mapid, bkmap, can_pack
+
+
+
 def _connect(ip, timeout):
     """按厂商密码表逐个尝试 SSH, 返回 (client, last_error)。"""
     import paramiko
@@ -147,40 +297,91 @@ def parse_map_tar(raw_tar):
 MAP_TAR_PATH = "/userdata/run/record.tar.gz"
 
 
-def _fetch_map_apos(ip, timeout):
-    """优先用 APOS 分块读地图包：和上位机同一条通道，不需要 SSH。"""
-    from core.apos.stream import UploadStream
+def _fetch_map_apos(ip, timeout, stream=None):
+    """用 APOS 读**当前活动地图**(优先活动地图 bkmap, 回退 record 包)。
 
-    st = UploadStream()
-    try:
+    ★ 有共享推送流时必须用它: 同一进程里再开一个 libapos 句柄,
+      两个 libapos 句柄会抢 SDK 全局锁 —— 实测读到地图后第一次发事件就卡死
+      (2026-11-30)。没有共享流时才临时自建一个。
+    ★ 所有页面的地图读取统一走 read_active_map(用户 2026-12-01):
+      原来只读 /userdata/run/record.tar.gz, 重建地图后它可能还是旧图,
+      循环清扫/续航测试会拿到上一张旧地图。
+    """
+    st = stream
+    own = False
+    if st is None or not getattr(st, "running", False):
+        from core.apos.stream import UploadStream
+        st = UploadStream()
+        own = True
         if not st.start(str(ip), ["/CleanTask/CleanAppStatus"]):
             raise RuntimeError("APOS 连接失败")
-        raw = st.read_file_bytes(
-            MAP_TAR_PATH, timeout_ms=int(max(3.0, float(timeout)) * 1000))
-        if not raw:
-            raise RuntimeError("APOS 读不到 %s" % MAP_TAR_PATH)
-        return parse_map_tar(raw)
+    try:
+        # 预览/选区域只需要地图内容: 允许 mapID 读不到(老固件/测试桩)
+        data, _mapid, _bkmap, _can = read_active_map(
+            st, need_pack_info=False, require_mapid=False)
+        return data
     finally:
-        try:
-            st.stop()
-        except Exception:
-            pass
+        if own:
+            try:
+                st.stop()
+            except Exception:
+                pass
 
 
-def fetch_map(ip, timeout=8.0, attempts=2):
+#: 跨页面地图读取串行锁 + 最近一次结果缓存(用户 2026-12-01):
+#: 续航/循环清扫/重定位页都会在连接后预取地图, 多线程并行"暂停设备页-停流-
+#: 建会话"会互相踩(实测出现订阅失败/闪退)。这里统一串行, 并缓存最近一次结果,
+#: 多页面同时预取只真正读一次。
+_MAP_IO_LOCK = threading.RLock()
+_LAST_MAP = {"ip": "", "ts": 0.0, "data": None}
+LAST_MAP_TTL = 20.0
+
+
+def fetch_map_isolated(ip, peer=None, stream=None, ttl=LAST_MAP_TTL):
+    """串行读取地图(跨页面共用), ttl 内且同一台设备直接复用上次结果。
+
+    peer 仅为兼容旧调用保留: 现在不再暂停设备页/停流, 传了也不会用到。
+
+    ★ 用户 2026-12-01 闪退复盘: 早先"暂停设备页→停共享流→另开会话读→恢复"
+      会频繁 DeInit/新建会话, 机器人还没释放旧会话时新会话订阅失败, 再退回
+      SSH, 进程里同时存在多个 libapos 会话 —— 反而更容易触发原生崩溃。
+      现在改为: 有共享推流就直接在共享句柄上读(SDK/BinPack 调用已进程级
+      串行化), 没有共享流时才临时自建; 不再停流/暂停设备页。
+    """
+    ip = str(ip or "").strip()
+    with _MAP_IO_LOCK:
+        last = _LAST_MAP
+        if (last["data"] is not None and last["ip"] == ip
+                and time.time() - last["ts"] <= float(ttl)):
+            return last["data"]
+        use = stream if (stream is not None
+                         and getattr(stream, "running", False)) else None
+        data = fetch_map(ip, stream=use)
+        _LAST_MAP.update(ip=ip, ts=time.time(), data=data)
+        return data
+
+
+def invalidate_shared_map(ip=None):
+    """地图可能变了(重连/测试结束)时清掉跨页面缓存。"""
+    with _MAP_IO_LOCK:
+        if ip is None or _LAST_MAP["ip"] == str(ip or "").strip():
+            _LAST_MAP.update(ip="", ts=0.0, data=None)
+
+
+def fetch_map(ip, timeout=8.0, attempts=2, stream=None):
     """读取机器人当前地图; 失败抛异常。
 
     ★ 地图可能变化, **不允许退回上次缓存**(用户 2026-11-29): 读不到就直接报错,
       让用户处理连接, 而不是拿旧地图选区域。
-    ★ 优先 APOS 分块读 `/userdata/run/record.tar.gz`（不建 SSH 会话）；
-      APOS 不可用时再退回 SSH 读同样的包。
+    ★ 优先 APOS 分块读 `/userdata/run/record.tar.gz`（有共享流时复用同一个
+      句柄）；APOS 不可用时再退回 SSH 读同样的包。
     ★ 串行化: 预取和点击可能同时来, 并发读取会把机器人卡死(见 _FETCH_LOCK)。
     """
     if not _FETCH_LOCK.acquire(timeout=1.0):
         raise RuntimeError("地图正在读取中，请稍后重试")
     try:
         try:
-            return _fetch_map_apos(ip, timeout)
+            return _fetch_map_apos(ip, timeout, stream=stream)
         except Exception as e:
             log.info("[地图] APOS 读取失败，回退 SSH: %s" % e)
         return _fetch_map_ssh(ip, timeout, attempts)

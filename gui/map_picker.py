@@ -11,8 +11,8 @@ from PySide6.QtGui import (QColor, QFont, QFontMetricsF, QImage, QPainter,
 from PySide6.QtWidgets import (QDialog, QGraphicsEllipseItem, QGraphicsItem,
                                QGraphicsPixmapItem, QGraphicsRectItem,
                                QGraphicsScene, QGraphicsView, QHBoxLayout,
-                               QLabel, QPushButton, QSizePolicy,
-                               QVBoxLayout)
+                               QLabel, QMessageBox, QPushButton,
+                               QSizePolicy, QVBoxLayout)
 
 from gui.widgets import NoWheelComboBox
 
@@ -296,6 +296,8 @@ class PointPin(QGraphicsItem):
 
 class MapSelectorDialog(QDialog):
     SCALE = 1                     # 场景像素/地图格(1 格=5cm); 弹窗再按地图大小自适应
+    MAX_ZONES = 10                # 划区最多 10 个(用户 2026-12-01)
+    MIN_ZONE_MM = 1000            # 单个划区不能小于 1×1 m(用户 2026-12-01)
 
     def __init__(self, map_data, parent=None, mode=None, rooms=None,
                  zones=None, point=None):
@@ -323,6 +325,8 @@ class MapSelectorDialog(QDialog):
         self._origin = None
         self._temp = None
         self._drag = None            # 拖动已有划区
+        #: 用户是否改过选择(清空也算): 空选择时点「确定」= 确认清空该行
+        self._changed = False
         self._fitting = False        # fitInView 重入保护
         self._base_pix = None        # 底图只渲染一次(点击房间会重画)
         self._base_item = None
@@ -386,7 +390,7 @@ class MapSelectorDialog(QDialog):
         root.addLayout(btns)
 
     def _fit_window(self):
-        """弹窗大小跟随地图内容, 最多占屏幕 88%(用户 2026-11-28)。"""
+        """弹窗大小跟随地图内容, 比原始尺寸大 20%, 且不超出工具窗口。"""
         scale = self.SCALE
         b = content_rect(self.data)
         if b:
@@ -400,12 +404,21 @@ class MapSelectorDialog(QDialog):
             self.resize(620, 480)
             return
         self.scene.setSceneRect(rect)
-        scr = self.screen()
-        avail = (scr.availableGeometry() if scr is not None
-                 else QRect(0, 0, 1280, 800))
         chrome_h = 148          # 顶部模式栏 + 提示行 + 底部按钮 + 边距
-        w = min(int(rect.width()) + 28, int(avail.width() * 0.88))
-        h = min(int(rect.height()) + chrome_h, int(avail.height() * 0.9))
+        base_w = int(rect.width()) + 28
+        base_h = int(rect.height()) + chrome_h
+        # 用户 2026-12-01: 比原来大 40% 即可, 不要超出工具窗口范围
+        win = self.parentWidget().window() if self.parentWidget() else None
+        if win is not None:
+            max_w = int(win.width() * 0.95)
+            max_h = int(win.height() * 0.95)
+        else:
+            scr = self.screen()
+            avail = (scr.availableGeometry() if scr is not None
+                     else QRect(0, 0, 1280, 800))
+            max_w, max_h = int(avail.width() * 0.88), int(avail.height() * 0.9)
+        w = min(int(base_w * 1.4), max_w)
+        h = min(int(base_h * 1.4), max_h)
         self.resize(max(400, w), max(360, h))
         QTimer.singleShot(0, self._fit_map)
 
@@ -430,6 +443,12 @@ class MapSelectorDialog(QDialog):
     def _render(self):
         self.scene.clear()
         self._zone_items = []
+        # ★ 清场景后, 交互状态里引用过的图元(拖拽中/正在画的临时矩形)都已
+        #   被删除; 不重置的话下一次鼠标移动/释放会去操作已释放的
+        #   QGraphicsItem → 堆损坏闪退(用户 2026-12-01 测划区上限/右键删除)。
+        self._origin = None
+        self._temp = None
+        self._drag = None
         scale = self.SCALE
         # 底图
         if self._base_pix is None:
@@ -533,7 +552,7 @@ class MapSelectorDialog(QDialog):
         for rid, (cx, cy) in sorted(self._room_centers.items()):
             p = QPointF(cx * self.SCALE,
                         (sm["height"] - 1 - cy) * self.SCALE)
-            label = MapLabel(str(rid))
+            label = MapLabel("房间%d" % rid)   # 1 就是“房间1”(按 ID 显示)
             label.setPos(p)
             self.scene.addItem(label)
 
@@ -568,10 +587,11 @@ class MapSelectorDialog(QDialog):
         if isinstance(idx, int) and 0 <= idx < len(self.zones):
             self.zones[idx] = [min(x1, x2), min(y1, y2),
                                max(x1, x2), max(y1, y2)]
+            self._changed = True
 
     def _update_info(self):
         if self.mode == "rooms":
-            picked = " ".join("房间%d" % i for i in self.rooms)
+            picked = " ".join("房间%d" % i for i in sorted(self.rooms))
             txt = "已选: %s" % (picked or "点击地图上的房间进行选择")
             self.info.setToolTip("点击房间可多选，再次点击取消")
         elif self.mode == "point":
@@ -583,8 +603,13 @@ class MapSelectorDialog(QDialog):
         else:
             picked = " ".join("区域%d" % (i + 1)
                               for i in range(len(self.zones)))
-            txt = "已画: %s" % (picked or "在空白处拖拽画清扫区域")
-            self.info.setToolTip("空白处拖拽新建区域；按住已有区域可拖动位置")
+            txt = "已画: %s" % (
+                picked or "在空白处拖拽画清扫区域（最多 %d 个）"
+                % self.MAX_ZONES)
+            self.info.setToolTip(
+                "空白处拖拽新建区域（最多 %d 个，单个不小于 1×1 m）；"
+                "按住已有区域可拖动位置；右键点击区域可删除"
+                % self.MAX_ZONES)
         self.info.setText(txt)
 
     def _mode_changed(self, *_):
@@ -595,10 +620,21 @@ class MapSelectorDialog(QDialog):
         self.rooms = []
         self.zones = []
         self.point = None
+        self._changed = True          # 清空也是用户的明确修改
         self._render()
 
     # ── 交互 ──
     def _on_press(self, ev):
+        if ev.button() == Qt.RightButton:
+            # 右键删除对应划区(用户 2026-12-01)
+            if self.mode == "zones":
+                p = self.view.mapToScene(ev.position().toPoint())
+                item = self._zone_item_at(p)
+                if item is not None:
+                    # ★ 不在鼠标事件回调里直接删图元(视图内部还持有指针,
+                    #   返回事件循环时可能崩溃) —— 和房间选择一样延后一轮。
+                    QTimer.singleShot(0, lambda it=item: self._delete_zone(it))
+            return
         if ev.button() != Qt.LeftButton:
             return
         p = self.view.mapToScene(ev.position().toPoint())
@@ -612,6 +648,7 @@ class MapSelectorDialog(QDialog):
 
             def _set_point():
                 self.point = [x, y]
+                self._changed = True
                 self._render()
             QTimer.singleShot(0, _set_point)
             return
@@ -656,8 +693,35 @@ class MapSelectorDialog(QDialog):
             return
         x1, y1 = self._scene_mm(r.topLeft())
         x2, y2 = self._scene_mm(r.bottomRight())
-        self.zones.append([x1, y1, x2, y2])
+        self._add_zone([x1, y1, x2, y2])
+
+    def _add_zone(self, rect_mm):
+        """新增一个划区; 小于 1×1 m 或超过 10 个时只提示, 不添加。"""
+        x1, y1, x2, y2 = rect_mm
+        if (abs(x2 - x1) < self.MIN_ZONE_MM
+                or abs(y2 - y1) < self.MIN_ZONE_MM):
+            self.info.setText(
+                "区域过小，请重新设置（不能小于 %d×%d m）"
+                % (self.MIN_ZONE_MM // 1000, self.MIN_ZONE_MM // 1000))
+            return False
+        if len(self.zones) >= self.MAX_ZONES:
+            self.info.setText("最多只能画 %d 个清扫区域，无法再新增"
+                              % self.MAX_ZONES)
+            return False
+        self.zones.append(list(rect_mm))
+        self._changed = True
         self._add_zone_item(self.zones[-1])
+        self._update_info()
+        return True
+
+    def _delete_zone(self, item):
+        """右键删除一个划区, 剩下的区域重新编号。"""
+        idx = item.data(0)
+        if not isinstance(idx, int) or not (0 <= idx < len(self.zones)):
+            return
+        del self.zones[idx]
+        self._changed = True
+        self._render()
         self._update_info()
 
     def _toggle_room(self, p):
@@ -669,16 +733,31 @@ class MapSelectorDialog(QDialog):
             self.rooms.remove(room)
         else:
             self.rooms.append(room)
+        self._changed = True
         self._render()
 
     def _accept(self):
-        if self.mode == "rooms" and not self.rooms:
-            self.info.setText("请先在地图上点击要清扫的房间")
-            return
-        if self.mode == "zones" and not self.zones:
-            self.info.setText("请先拖拽画出清扫区域")
-            return
-        if self.mode == "point" and not self.point:
-            self.info.setText("请先在地图上点选定点位置")
+        hint = {
+            "rooms": "请先在地图上点击要清扫的房间",
+            "zones": "请先拖拽画出清扫区域",
+            "point": "请先在地图上点选定点位置",
+        }.get(self.mode, "请先选择清扫区域")
+        empty = ((self.mode == "rooms" and not self.rooms)
+                 or (self.mode == "zones" and not self.zones)
+                 or (self.mode == "point" and not self.point))
+        if empty:
+            if self._changed:
+                # 用户明确清空过选择: 点「确定」就是要清掉这一行的选区
+                self.accept()
+                return
+            self.info.setText(hint)
+            # 没选任何区域时也允许退出(用户 2026-12-01): 取消/Esc 之外,
+            # 点「确定」也问一句要不要直接关闭, 不再只能干看着提示。
+            if QMessageBox.question(
+                    self, "尚未选择清扫区域",
+                    "还没有选择任何清扫区域。\n\n要退出选择界面吗？",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.Yes) == QMessageBox.Yes:
+                self.reject()
             return
         self.accept()

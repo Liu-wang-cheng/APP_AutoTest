@@ -64,6 +64,8 @@ def test_stream_parses_property_upload_event():
                                "AposTimeStamp": 99}).encode()
 
     stream._api = (types.SimpleNamespace(), _BP)
+    stream._accept_events = True      # 模拟订阅成功后的正常回调
+    stream._handle = 1
     stream._on_event(1, b"/AposSystem/PropertyUpload", 0, 1)
     values = stream.values()
     assert values["/MotorFan/Speed"] == 1200
@@ -80,6 +82,8 @@ def test_stream_ignores_other_topics_and_bad_payload():
             return b"not json"
 
     stream._api = (types.SimpleNamespace(), _BP)
+    stream._accept_events = True      # 模拟订阅成功后的正常回调
+    stream._handle = 1
     stream._on_event(1, b"/Log/KeyLog", 0, 1)
     assert stream.values() == {}
     stream._on_event(1, b"/AposSystem/PropertyUpload", 0, 1)  # 坏 JSON 不崩

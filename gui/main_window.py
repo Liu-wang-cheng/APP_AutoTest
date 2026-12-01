@@ -193,33 +193,6 @@ class MainWindow(CaseFileMixin, QMainWindow):
         except Exception as e:
             log.debug(f"[更新] 清理旧程序备份失败(忽略): {e}")
 
-    def on_check_update(self):
-        """「检查更新」按钮: 手动检查。
-
-        与自动检查的区别是**必须有反馈** —— 自动检查每 8 小时静默跑一次, 只在发现
-        新版时弹窗(平时不打扰); 手动点是用户的明确意图, 所以"已是最新""检查失败"
-        "没配仓库"都要说一声, 否则点了没反应, 用户会以为按钮坏了。
-        """
-        if self.worker:
-            self._update_message("现在不方便检查",
-                                 "用例正在执行中。等这一轮跑完再点即可 —— "
-                                 "反正更新也要重启程序才能生效。", kind="warn")
-            return
-        if self._update_thread is not None and self._update_thread.isRunning():
-            self._set_status("正在检查更新，请稍候…", self.status_label)
-            return
-        self._update_manual = True
-        self.update_btn.setEnabled(False)
-        self._set_status("正在检查更新…", self.status_label)
-        # ★ 起不来线程时必须**把按钮点亮回去**: 检查期间按钮是灰的, 而"恢复正常"
-        #   只写在回调 _on_update_checked 里 —— 线程压根没起来就不会有回调, 按钮
-        #   从此永久置灰(用户只能重启程序)。配置瞬时读不到(企业加密文件正在解密)
-        #   在这个项目里是承认存在的场景, 不是假想。
-        if not self._check_update_now():
-            self.update_btn.setEnabled(not getattr(self, "_locked", False))
-            self._update_manual = False
-            self._set_status("检查更新没启动起来，请稍后再试", self.status_label)
-
     def _check_update_now(self):
         """发起一次检查; 返回是否真的起了后台线程。
 
@@ -245,10 +218,6 @@ class MainWindow(CaseFileMixin, QMainWindow):
             return                      # 关窗后迟到的结果不再弹模态框
         manual = bool(getattr(self, "_update_manual", False))
         self._update_manual = False
-        if hasattr(self, "update_btn"):
-            # 检查期间禁用了按钮, 这里恢复 —— 但若此刻正在跑用例(锁定中)必须保持禁用,
-            # 否则会把 _set_locked 刚置的灰又点亮
-            self.update_btn.setEnabled(not getattr(self, "_locked", False))
         log.info(f"[更新] {result.message}")
         # ★ 弹窗只能有一个: 上一个更新弹窗还没关时, 迟到的检查结果直接忽略
         #   (包括手动检查的"已是最新/失败"反馈 —— 不能叠在已有更新弹窗上)
@@ -290,6 +259,7 @@ class MainWindow(CaseFileMixin, QMainWindow):
             self._set_status("更新包正在下载，请稍候…", self.status_label)
             return
         self._set_status(f"正在下载更新 v{result.info.version}…", self.status_label)
+        self._set_nav_message(f"正在下载更新 v{result.info.version}…")
         self._update_target_version = result.info.version
         self._dl_logged_key = None          # 进度日志台阶清零(见 _on_download_progress)
         self._update_download_thread = UpdateDownloadThread(
@@ -312,6 +282,7 @@ class MainWindow(CaseFileMixin, QMainWindow):
         else:
             key, step = got // (10 << 20), 1      # 总长未知 -> 按 10MB 台阶
             msg, done = f"正在下载更新… {speed}", False
+        self._set_nav_message(msg)          # 顶部导航条中间, 各页面都看得到
         last = getattr(self, "_dl_logged_key", None)
         if done or last is None or key >= last + step:
             self._dl_logged_key = key
@@ -320,6 +291,7 @@ class MainWindow(CaseFileMixin, QMainWindow):
             self.status_label.setText(msg)               # 只刷新界面
 
     def _on_download_done(self, bat_path, err):
+        self._set_nav_message("")           # 下载结束, 清掉导航条进度提示
         if err:
             self._update_ready_version = ""
             self._set_status("更新失败", self.status_label)
@@ -363,6 +335,15 @@ class MainWindow(CaseFileMixin, QMainWindow):
         (label or self.env_status).setText(msg)
         if msg:
             log.info(msg)
+
+    def _set_nav_message(self, text):
+        """在顶部导航条正中间显示全局提示(更新下载进度), 各页面都可见。"""
+        try:
+            nav = getattr(self, "nav", None)
+            if nav is not None and hasattr(nav, "set_center_message"):
+                nav.set_center_message(text)
+        except Exception:
+            pass
 
     def _attach_log_handler(self):
         """把 core.logger 的日志转到 GUI「运行日志」页签(用户要求界面可见)。"""
@@ -478,12 +459,8 @@ class MainWindow(CaseFileMixin, QMainWindow):
         self.stop_btn.clicked.connect(self.on_stop)
         lay.addWidget(self.stop_btn)
 
-        # 手动检查更新: 平时启动后会自动检查(每 8 小时一次, 静默——只在有新版时弹窗);
-        # 手动点这个则**必须有反馈**(已是最新/失败都要说一声), 否则用户以为按钮没反应
-        self.update_btn = QPushButton("检查更新")
-        self.update_btn.setToolTip("立即检查是否有新版本\n(程序启动后会自动检查一次, 之后每 8 小时一次)")
-        self.update_btn.clicked.connect(self.on_check_update)
-        lay.addWidget(self.update_btn)
+        # ★ 不再放「检查更新」按钮(用户 2026-12-01): 启动时自动检查一次、
+        #   之后每 8 小时自动检查, 发现新版本才弹窗, 用户自己决定何时更新。
 
         return bar
 
@@ -2262,10 +2239,7 @@ class MainWindow(CaseFileMixin, QMainWindow):
                    self.case_name_edit, self.priority_combo,
                    self.case_wait_edit, self.case_combo,
                    self.batt_btn,
-                   self.yaml_refresh_btn, self.yaml_apply_btn,
-                   # 用例执行期间「检查更新」置灰: 变了也没法立刻重启安装,
-                   # 点它只会得到一个"请等本轮跑完"的提示 —— 不如直接禁用
-                   self.update_btn]
+                   self.yaml_refresh_btn, self.yaml_apply_btn]
         widgets += self._quick_btns
         for w in widgets:
             w.setEnabled(not locked)
@@ -2915,6 +2889,12 @@ class MainWindow(CaseFileMixin, QMainWindow):
         #   没有这行又有其它退出迹象, 就说明进程是被硬结束的(见 core/crashlog.py)。
         self._closing = True; self._first_check_timer.stop()
         log.info("[退出] 收到关窗请求")
+        # 释放按机器人 IP 的连接锁(多开时另一实例才能连这台设备)
+        try:
+            from gui.device_lock import release_all
+            release_all()
+        except Exception:
+            pass
         # ★ 防抖中的编辑必须先落盘: 用户改完名字/步骤立刻关窗, 不能丢
         self._flush_pending_edit()
         save_geometry(self)               # 下次打开沿用这次的大小/位置(用户要求)

@@ -23,7 +23,6 @@ from core.driver import BASE_DIR, REPORT_SUBDIRS
 from core.endurance import _acquire_lock, _release_lock
 from core.loop_clean import (parse_area_ids, parse_point, parse_zones,
                              run_loop_clean)
-from core.apos.map_data import fetch_map
 from gui.area_cell import (AreaCell, MapCacheMixin,
                            point_text,
                            rooms_text as _rooms_text,
@@ -63,19 +62,26 @@ class LoopWorker(QThread):
         lock = None
         peer_paused = False
         try:
-            lock = _acquire_lock()
+            lock = _acquire_lock(self._ip)
+            # ★ 统一设备通道(用户 2026-12-01): 复用设备页推送流, 不多开会话
+            # 测试期间挂起设备页服务(只停它的轮询/看门狗, 不断流), 避免两边
+            # 抢同一条推送会话; 推流活着就复用同一个句柄, 不另开会话。
             if self._peer is not None:
                 try:
                     peer_paused = bool(self._peer.pause_param_stream())
                 except Exception:
                     peer_paused = False
+            shared = self._stream
+            use_stream = (shared if (shared is not None
+                                     and getattr(shared, "running", False))
+                          else None)
             result, base = run_loop_clean(
                 self._ip, self._combos, clean_battery=self._clean,
                 recharge_battery=self._recharge, max_rounds=self._max,
                 sample_interval=self._interval,
                 log_fn=self.log_line.emit, stop_event=self._stop,
                 on_state=self.state.emit,
-                stream=self._stream)
+                stream=use_stream)
             rounds = len(result.get("rounds") or [])
             self.finished_run.emit(
                 bool(result.get("completed")),
@@ -325,7 +331,7 @@ class LoopCleanPage(MapCacheMixin, QWidget):
         self.table.setCellWidget(r, 4, water_combo)
         area_edit = QLineEdit(_rooms_text(area_ids))
         area_edit.setPlaceholderText("如 1,2")
-        area_edit.setToolTip("选区清扫时必填：房间 ID，逗号分隔")
+        area_edit.setToolTip("点「选择清扫区域」在地图上选择房间")
         zone_list = parse_zones(zones)
         area_edit.setProperty("zones", zone_list)
         area_edit.setProperty("rooms_text", _rooms_text(area_ids))
@@ -352,8 +358,9 @@ class LoopCleanPage(MapCacheMixin, QWidget):
             ctype = t.currentData()
             a.setEnabled(True)
             cell.pick_btn.setEnabled(ctype in ("rooms", "zones", "point"))
-            # 只有选区可以手输房间 ID；其它类型只做展示
-            a.setReadOnly(ctype != "rooms")
+            # 选区/划区/定点都只能从地图选择, 不允许手动输入
+            # 选区/划区/定点都只能从地图选择, 不允许手动输入(用户 2026-12-01)
+            a.setReadOnly(True)
             if ctype == "zones":
                 a.setPlaceholderText("点「选择清扫区域」画区域")
                 _show_zones(a, a.property("zones") or [])
@@ -362,7 +369,7 @@ class LoopCleanPage(MapCacheMixin, QWidget):
                 pt = parse_point(a.property("point"))
                 a.setText(point_text(pt))
             elif ctype == "rooms":
-                a.setPlaceholderText("如 1,2")
+                a.setPlaceholderText("点「选择清扫区域」选择房间")
                 a.setText(a.property("rooms_text") or "")
             else:
                 a.setText("全图清扫")        # 全局清扫: 区域固定是全图
@@ -474,31 +481,26 @@ class LoopCleanPage(MapCacheMixin, QWidget):
             QMessageBox.warning(self, "未填写 IP",
                                 "请先在右上角选择扫地机 IP。")
             return
+        if self._map_waiters.get(ip):
+            return                     # 正在后台读地图: 忽略重复点击
         QApplication.setOverrideCursor(Qt.WaitCursor)
-        # 连接后已经在后台预取: 稍等它完成, 避免重复读取
-        data = self._wait_cached_map(ip)
-        if (data is None and self._map_thread is not None
-                and self._map_thread.isRunning()):
-            # 预取还在跑: 不能再开一条读取(并发读取会把机器人卡死)
+
+        def _open(data):
             QApplication.restoreOverrideCursor()
-            QMessageBox.information(
-                self, "地图读取中",
-                "正在读取机器人地图，请稍候再点一次。")
-            return
-        try:
-            if data is None:
-                # 兜底: 用短超时, 别让界面在这里卡几十秒
-                data = fetch_map(ip, timeout=5.0, attempts=1)
-                self._map_cache[ip] = (time.time(), data)
-        except Exception as e:
+            self._open_area_dialog(cell, ctype, data)
+
+        def _fail(msg):
             QApplication.restoreOverrideCursor()
             QMessageBox.warning(
                 self, "读取地图失败",
-                "无法读取机器人地图：%s\n\n地图优先走 APOS 读取，失败时会"
+                "无法读取机器人地图：%s。地图优先走 APOS 读取，失败时会"
                 "回退 SSH(22 端口)；两条通道都读不到时请确认 APOS 连接正常、"
-                "机器人 22 端口可连，或重启机器人后再试。" % e)
-            return
-        QApplication.restoreOverrideCursor()
+                "机器人 22 端口可连，或重启机器人后再试。" % msg)
+
+        # 非阻塞: 没缓存时后台读, 读完自动弹地图选择框(界面不再假死)
+        self.request_map(ip, _open, _fail)
+
+    def _open_area_dialog(self, cell, ctype, data):
         edit = cell.edit
         # 带上这一行已选的内容, 打开地图就能看到之前的选择
         init_rooms, init_zones, init_point = [], [], None
@@ -514,24 +516,33 @@ class LoopCleanPage(MapCacheMixin, QWidget):
                                 point=init_point)
         if dlg.exec() != QDialog.Accepted:
             return
-        if ctype == "rooms" and dlg.rooms:
+        # ★ 确定即回填(包括空选择 = 用户点「清空选择」后确认, 要清掉该行)
+        if ctype == "rooms":
             text = _rooms_text(dlg.rooms)
             edit.setProperty("rooms_text", text)
             edit.setText(text)
-            self.log.appendPlainText("[地图] 已选择房间: %s" % text)
-        elif ctype == "zones" and dlg.zones:
+            self.log.appendPlainText(
+                "[地图] 已选择房间: %s" % text if dlg.rooms
+                else "[地图] 已清空选区")
+        elif ctype == "zones":
             edit.setProperty("zones", parse_zones(dlg.zones))
             _show_zones(edit, dlg.zones)
-            self.log.appendPlainText(
-                "[地图] 已选择划区: %d 个区域（%s）"
-                % (len(dlg.zones), "；".join(
-                    "(%d,%d)-(%d,%d)" % tuple(z) for z in dlg.zones)))
-        elif ctype == "point" and dlg.point:
-            edit.setProperty("point", list(dlg.point))
+            if dlg.zones:
+                self.log.appendPlainText(
+                    "[地图] 已选择划区: %d 个区域（%s）"
+                    % (len(dlg.zones), "；".join(
+                        "(%d,%d)-(%d,%d)" % tuple(z) for z in dlg.zones)))
+            else:
+                self.log.appendPlainText("[地图] 已清空划区")
+        else:
+            edit.setProperty("point", list(dlg.point) if dlg.point else None)
             edit.setText(point_text(dlg.point))
-            self.log.appendPlainText(
-                "[地图] 已选择定点: (%d, %d)（1.5m 见方，扫 2 遍）"
-                % tuple(dlg.point))
+            if dlg.point:
+                self.log.appendPlainText(
+                    "[地图] 已选择定点: (%d, %d)（1.5m 见方，扫 2 遍）"
+                    % tuple(dlg.point))
+            else:
+                self.log.appendPlainText("[地图] 已清空定点")
         self._save_settings()
 
     def _load_settings(self):

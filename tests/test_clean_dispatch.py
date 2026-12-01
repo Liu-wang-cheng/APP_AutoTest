@@ -54,7 +54,7 @@ class FakeStream:
     def read(self, paths=None, timeout_ms=1500):
         return {p: 1 for p in (paths or [])}
 
-    def start(self, ip=None, paths=None, preserve=False):
+    def start(self, ip=None, paths=None, preserve=False, auto_restart=False):
         self.running = True
         return True
 
@@ -72,7 +72,8 @@ class FakeStream:
                      "app_sweeper_start_area_clean",
                      "app_sweeper_start_curpoint_clean"):
             self._enter_clean()
-        elif event in ("stop_clean", "kill_all_nodes"):
+        elif event in ("stop_clean", "app_sweeper_stop_clean",
+                       "kill_all_nodes"):
             self.status = "work_status_idle"
         return 0
 

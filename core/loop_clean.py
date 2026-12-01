@@ -18,7 +18,7 @@ from core.apos.faults import event_name, is_fault_event
 from core.apos.mcu import McuStream
 from core.apos.service import ParamService
 from core.apos.stream import UploadStream
-from core.driver import REPORT_SUBDIRS
+from core.driver import REPORT_SUBDIRS, unique_path
 from core.endurance import (CLEAN_STATUSES, TASK_ACTIVE_STATUSES,
                             _abs_out_dir, _battery,
                             _fmt_duration, _keepalive, _pct_text,
@@ -240,8 +240,9 @@ def run_loop_clean(ip, combos, clean_battery=30, recharge_battery=20,
     """
     combos = [tuple(c) for c in (combos or []) if c]
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    base = _abs_out_dir(out_dir or os.path.join(
-        "reports", REPORT_SUBDIRS["loop"], "loop_%s" % stamp))
+    base = (_abs_out_dir(out_dir) if out_dir else
+            unique_path(_abs_out_dir(os.path.join(
+                "reports", REPORT_SUBDIRS["loop"], "loop_%s" % stamp))))
     os.makedirs(base, exist_ok=True)
     run_log = os.path.join(base, "run.log")
     on_log = log_fn

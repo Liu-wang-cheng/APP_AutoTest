@@ -32,6 +32,34 @@ log = get_logger()
 EVENT_CB = ctypes.CFUNCTYPE(None, ctypes.c_int32, ctypes.c_char_p,
                             ctypes.c_int32, ctypes.c_void_p)
 
+#: 进程级调用锁(用户 2026-12-01 闪退排查):
+#: libapos_client 和 BinpackCLR 都是 .NET 实现, 本身不是线程安全的。原先
+#: 回调线程(解析推送)与 GUI/服务线程(读属性、读地图、发事件)会同时调用,
+#: 表现为偶发 `Windows fatal exception: access violation` 原生崩溃。
+#: 两把锁分开: SDK 调用与 BinPack 调用各自串行化 —— 回调只碰 BinPack,
+#: 所以 SDK 读调用期间不会把回调锁死(否则实测读会超时)。
+_SDK_LOCK = threading.RLock()
+_BP_LOCK = threading.RLock()
+
+
+class _Serialized:
+    """给 WinDLL 对象包一层: 每次方法调用都拿同一把进程级锁(只包单次调用)。"""
+
+    def __init__(self, target, lock):
+        self._target = target
+        self._lock = lock
+
+    def __getattr__(self, name):
+        attr = getattr(self._target, name)
+        if not callable(attr):
+            return attr
+
+        def _call(*args, **kwargs):
+            with self._lock:
+                return attr(*args, **kwargs)
+
+        return _call
+
 
 class UploadStream:
     """订阅属性上传流；线程安全。值由 SDK 内部线程回调写入。"""
@@ -56,26 +84,46 @@ class UploadStream:
         self._last_event = 0.0
         self._handle = -1
         self._cb = None              # 必须保持引用，否则回调被 GC
+        #: 回调 thunk 保活池(用户 2026-12-01 闪退审查): SDK DeInit 之后内部
+        #  线程仍可能派发最后一个回调; CFUNCTYPE 一旦被 GC, C++ 再调就是
+        #  野指针 → `Windows fatal exception: access violation` 原生闪退。
+        #  推流每 30~40 秒重建一次会话, 这个窗口非常多, 所以 thunk 永不释放。
+        self._cb_keepalive = []
+        #: 回调入口开关: 停流时先关掉, 迟到回调直接返回, 不再碰已释放的数据
+        self._accept_events = False
         self._root = None
         self._api = None             # (libapos_client, BinpackCLR)
         self._paths = []
         self._ip = ""
+        #: 推送看门狗: 机器人侧推送约 30~40 秒会自己停, 需要定期 AposSdkInit
+        #  重建会话(GUI 的 ParamService 有自己的看门狗; 测试/脚本直接 new
+        #  UploadStream 时用 auto_restart=True 打开这条)。
+        self._auto_restart = False
+        self._keepalive_stop = threading.Event()
+        self._keepalive_thread = None
+        #: 最近一次 IO 时间; 看门狗不在长时间分块读(如地图包)中途重建会话
+        self._last_io = 0.0
 
     # ── 生命周期 ──
     @property
     def running(self):
         return self._handle > 0
 
-    def start(self, ip, paths, preserve=False):
+    def start(self, ip, paths, preserve=False, auto_restart=False):
         """连接机器人并开始接收上传流。失败返回 False（调用方退回轮询）。
 
         preserve=True: 重启订阅时保留已收到的值（界面不闪空）。
+        auto_restart=True: 开启推送看门狗, 每 ~28 秒重建一次会话
+        （机器人推送约 30~40 秒会自己停; 测试/脚本场景用）。
         """
         with self._life:
-            return self._start(ip, paths, preserve)
+            return self._start(ip, paths, preserve, auto_restart)
 
-    def _start(self, ip, paths, preserve=False):
-        self.stop(clear=not preserve)
+    def _start(self, ip, paths, preserve=False, auto_restart=False):
+        # ★ 内部重建不能走 stop(): 它会置 _keepalive_stop, 使看门狗线程在
+        #   一次重连失败后永久退出。显式的 stop() 仍然会置位。
+        self._stop_locked(clear=not preserve)
+        self._auto_restart = bool(auto_restart)
         paths = [str(p) for p in (paths or []) if p]
         if not ip or not paths or not self._license:
             return False
@@ -112,6 +160,7 @@ class UploadStream:
                 self.stop(clear=not preserve)
                 self._paths = list(paths)   # 失败也保留, 供看门狗重试
                 return False
+            self._accept_events = True      # 订阅成功后回调才允许处理
             root = bp.Init()
             for path in paths:
                 sub = bp.Init()
@@ -128,22 +177,66 @@ class UploadStream:
             self._paths = list(paths)       # 失败也保留, 供看门狗重试
             return False
         log.info(f"[上传流] 已订阅 {len(paths)} 条属性: {ip}")
+        self._start_keepalive()
         return True
+
+    def _start_keepalive(self):
+        if not self._auto_restart:
+            return
+        self._keepalive_stop.clear()
+        t = self._keepalive_thread
+        if t is not None and t.is_alive():
+            return
+        self._keepalive_thread = threading.Thread(
+            target=self._keepalive_loop, name="apos-keepalive", daemon=True)
+        self._keepalive_thread.start()
+
+    def _keepalive_loop(self):
+        """推送看门狗: 定期重建会话, 会话失效(下发 -1/属性冻结)自动恢复。"""
+        while not self._keepalive_stop.wait(28.0):
+            if not self._auto_restart:
+                break               # 调用方已关掉看门狗(普通 start)
+            if not self.running:
+                # ★ 会话断了(机器人重启/网络抖动): 继续重连, 只有显式
+                #   stop()(置 _keepalive_stop)才退出看门狗。原来这里直接
+                #   break, 一次重连失败后推送通道就再也不恢复。
+                try:
+                    self.restart()
+                except Exception as e:
+                    log.debug(f"[上传流] 看门狗重连异常: {e}")
+                continue
+            # 长时间分块读(地图包)期间不要中途换句柄
+            if time.time() - self._last_io < 5.0:
+                continue
+            try:
+                if not self.restart():
+                    log.debug("[上传流] 看门狗重连失败, 下轮再试")
+            except Exception as e:
+                log.debug(f"[上传流] 看门狗重连异常: {e}")
 
     def stop(self, clear=True):
         # 等正在进行的读结束再 DeInit（读调用有超时上限, 不会无限等）
+        self._keepalive_stop.set()
         with self._life:
             self._stop_locked(clear)
 
     def _stop_locked(self, clear=True):
+        # 先关回调入口: DeInit 之后迟到的回调直接返回, 不再解析已释放数据。
+        # 在 _api_lock 里关: 正在解析中的回调先跑完, 之后的回调进锁会看到
+        # False 直接返回 —— 保证 DeInit 之后没有任何回调再碰 binpack 指针。
+        with self._api_lock:
+            self._accept_events = False
         handle, self._handle = self._handle, -1
         if handle > 0 and self._api is not None:
             try:
                 self._api[0].AposSdkDeInit(handle)
             except Exception:
                 pass
-        # ★ 先 DeInit 再丢回调引用: SDK 内部线程可能还在调用回调，
-        #   CFUNCTYPE 对象被回收后 C++ 再调就是野指针（实测会直接崩进程）。
+        # ★ 回调 thunk 保活: SDK 收到 DeInit 后仍可能派发最后一个回调,
+        #   CFUNCTYPE 被 GC 后 C++ 再调就是野指针(原生闪退)。这里只断开本
+        #   实例引用, thunk 本身放进保活池永不释放。
+        if self._cb is not None:
+            self._cb_keepalive.append(self._cb)
         self._cb = None
         self._root = None
         if clear:
@@ -161,7 +254,8 @@ class UploadStream:
         paths = list(self._paths)
         if not paths:
             return False
-        return self.start(self._ip, paths, preserve=True)
+        return self.start(self._ip, paths, preserve=True,
+                          auto_restart=self._auto_restart)
 
     # ── 数据 ──
     def values(self):
@@ -231,6 +325,7 @@ class UploadStream:
             if len(out) >= max_bytes:
                 log.info(f"[上传流] 读文件超过上限 {max_bytes}: {path}")
                 break
+            self._last_io = time.time()
             with self._life:
                 if not self.running:
                     break
@@ -273,15 +368,21 @@ class UploadStream:
         return bytes(out)
 
     def send_event(self, event_id):
-        """在推流句柄上发 APOS 事件（基站版本刷新等）。返回 SDK 返回值。"""
+        """在推流句柄上发 APOS 事件（基站版本刷新等）。返回 SDK 返回值。
+
+        ★ 不要在 _api_lock 里调 SDK: SDK 的收线程同时处理发送应答与属性
+          回调, 而回调解析要拿 _api_lock —— 持锁发送会和回调互等(SDK 会卡住
+          到超时)。SDK 调用本身已由进程级 _SDK_LOCK 串行化。
+        """
         if not self.running:
             return -1
-        with self._api_lock:
-            try:
-                return int(self._api[0].AposSdkSendEvent(
-                    self._handle, str(event_id).encode("utf-8"), 0))
-            except Exception:
+        try:
+            if self._api is None or self._handle <= 0:
                 return -1
+            return int(self._api[0].AposSdkSendEvent(
+                self._handle, str(event_id).encode("utf-8"), 0))
+        except Exception:
+            return -1
 
     def send_binpack_event(self, event_id, params=None):
         """发带参数的事件（APOS 事件载荷就是 BinPack）。
@@ -590,6 +691,7 @@ class UploadStream:
 
     def _read_raw(self, paths, timeout_ms=3000):
         """一次 binpack 读，返回原始字节（失败 None）。"""
+        self._last_io = time.time()
         client, bp = self._api
         try:
             # ★ 构造/解析 Binpack 时加锁（CLR 对象不并发），但**不能**在
@@ -675,17 +777,26 @@ class UploadStream:
         bp.SetObject.restype = ctypes.c_void_p
         bp.ToString.argtypes = [ctypes.c_void_p]
         bp.ToString.restype = ctypes.c_char_p
-        self._api = (client, bp)
+        # ★ 所有 AposSdk*/BinPack 调用串行化(进程级), 防 .NET 侧并发访问违例
+        self._api = (_Serialized(client, _SDK_LOCK),
+                     _Serialized(bp, _BP_LOCK))
         return self._api
 
-    def _on_event(self, _handle, topic, _length, data):
+    def _on_event(self, handle, topic, _length, data):
         """SDK 线程回调：只做解析和合并，不做任何 UI/阻塞操作。"""
+        # ★ 句柄校验(用户 2026-12-01): 推流会话重建后, 旧会话迟到的回调不能
+        #   当成新会话的回调解析 —— 否则会读已释放的 binpack 指针 → 堆损坏。
+        if (not self._accept_events or self._handle <= 0
+                or int(handle) != int(self._handle)):
+            return                      # 已停流/重建中/旧会话: 直接丢弃
         try:
             if not data:
                 return
             name = topic.decode("utf-8", "replace") if topic else ""
             if "ServiceResponse" in name:
                 with self._api_lock:
+                    if not self._accept_events:
+                        return
                     raw = self._api[1].ToString(data)
                     if not raw:
                         return
@@ -702,6 +813,8 @@ class UploadStream:
             if "PropertyUpload" not in name:
                 return
             with self._api_lock:
+                if not self._accept_events:
+                    return
                 raw = self._api[1].ToString(data)
                 if not raw:
                     return
