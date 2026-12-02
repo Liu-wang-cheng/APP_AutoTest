@@ -21,6 +21,9 @@ import sys
 import sysconfig
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+from core.console import force_utf8_stdout  # noqa: E402
 PY = sys.executable
 DIST_NUITKA = os.path.join(ROOT, "dist_nuitka")
 APP_DIR = os.path.join(ROOT, "dist", "AutoTest")
@@ -172,6 +175,7 @@ def pack():
 
 
 def main():
+    force_utf8_stdout()      # CI(cp1252) 下打印中文不能崩
     ap = argparse.ArgumentParser()
     ap.add_argument("--pack", action="store_true", help="构建后打成分发 zip")
     args = ap.parse_args()
