@@ -63,21 +63,32 @@ def build_nuitka():
         "--include-package-data=ddddocr",
         "--include-package-data=uiautomator2",
         "--include-package-data=adbutils",
-        "--include-data-files=apos/*.dll=apos/",
-        "--include-data-dir=gui/assets=gui/assets",
-        "--include-data-dir=models=models",
-        "--include-data-file=config/locators.yaml=config/locators.yaml",
-        "--include-data-file=config/config.example.yaml=config/config.example.yaml",
-        "--include-data-file=config/fault_events/seed_mappings.json="
-        "config/fault_events/seed_mappings.json",
-        "--include-data-dir=Test_cases=Test_cases",
-        "--include-data-dir=Test_preconditions=Test_preconditions",
-        "--include-data-dir=Test_img=Test_img",
-        "--include-data-dir=apos=apos",
-        "--include-data-file=VERSION=VERSION",
-        "--include-data-file=CHANGELOG.md=CHANGELOG.md",
-        "--include-data-file=README.md=README.md",
     ]
+    # 只带仓库里真实存在的资源目录/文件: Test_img 等目录可能只有被 ignore 的
+    # 运行产物, CI checkout 后并不存在 —— Nuitka 遇到不存在的 data-dir 直接 FATAL。
+    data_dirs = (
+        ("gui/assets", "gui/assets"),
+        ("models", "models"),
+        ("Test_cases", "Test_cases"),
+        ("Test_preconditions", "Test_preconditions"),
+        ("Test_img", "Test_img"),
+        ("apos", "apos"),
+    )
+    for src, dst in data_dirs:
+        if os.path.isdir(os.path.join(ROOT, src)):
+            args.append("--include-data-dir=%s=%s" % (src, dst))
+    data_files = (
+        ("config/locators.yaml", "config/locators.yaml"),
+        ("config/config.example.yaml", "config/config.example.yaml"),
+        ("config/fault_events/seed_mappings.json",
+         "config/fault_events/seed_mappings.json"),
+        ("VERSION", "VERSION"),
+        ("CHANGELOG.md", "CHANGELOG.md"),
+        ("README.md", "README.md"),
+    )
+    for src, dst in data_files:
+        if os.path.isfile(os.path.join(ROOT, src)):
+            args.append("--include-data-file=%s=%s" % (src, dst))
     if os.path.isfile(icon):
         args.append("--windows-icon-from-ico=" + icon)
     # adbutils 的 adb.exe / AdbWin*.dll 是二进制数据, include-package-data
