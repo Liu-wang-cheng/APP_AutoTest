@@ -80,6 +80,14 @@ def build_nuitka():
     for src, dst in data_dirs:
         if os.path.isdir(os.path.join(ROOT, src)):
             args.append("--include-data-dir=%s=%s" % (src, dst))
+    # Nuitka 的 include-data-dir 不会带走 apos 下的 .dll(只带了 license/manifest);
+    # 必须显式 glob, 否则打包版连不上机器人。
+    apos_dir = os.path.join(ROOT, "apos")
+    if os.path.isdir(apos_dir):
+        for name in sorted(os.listdir(apos_dir)):
+            if name.lower().endswith(".dll"):
+                args.append("--include-data-file=apos/%s=apos/%s"
+                            % (name, name))
     data_files = (
         ("config/locators.yaml", "config/locators.yaml"),
         ("config/config.example.yaml", "config/config.example.yaml"),
