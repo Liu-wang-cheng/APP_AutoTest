@@ -54,6 +54,15 @@ def test_pick_shared_io_filters_dead_handles():
     assert rt.pick_shared_io(None, None) == (None, None)
 
 
+def test_merge_paths_keeps_shared_subscription():
+    """测试重连不能把设备页的宽订阅挤成测试自己的几条。"""
+    class _S:
+        _paths = ["/A", "/B", "/MotorFan/Speed"]
+
+    assert rt._merge_paths(["/A", "/C"], _S()) == \
+        ["/A", "/C", "/B", "/MotorFan/Speed"]
+
+
 def test_open_test_io_reuses_running_shared_handles():
     stream, mcu = _Stream(True), _Stream(True)
     st, got_mcu, own_stream, own_mcu = rt.open_test_io(

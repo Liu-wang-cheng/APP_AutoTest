@@ -50,6 +50,7 @@ BASE_DIR_MODULES = (
     "core.endurance",
     "core.loop_clean",
     "core.paths",
+    "core.recharge",
     "core.relocation",
     "core.runner",
     "core.vision",

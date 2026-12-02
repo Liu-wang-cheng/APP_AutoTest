@@ -849,7 +849,23 @@ class ParamService:
             return list(self._paths)
 
     def is_connected(self):
-        """链路是否还有数据: GUI 用它实时把"已连接"改成"未连接"。"""
+        """链路是否还有数据: GUI 用它实时把"已连接"改成"未连接"。
+
+        ★ 测试借用推流(pause_param_stream)时 ParamService 自己的看门狗暂停,
+          不能再只看 _connected: 必须看借出去的 UploadStream 是否还活着,
+          否则机器人离线、推流已断, 右上角还一直显示"已连接"(用户 2026-12-02)。
+        """
+        if self._stream_paused:
+            stream = self.stream
+            if stream is None or not getattr(stream, "running", False):
+                return False
+            try:
+                last = float(stream.last_event() or 0.0)
+            except Exception:
+                last = 0.0
+            # 推流句柄还在但 2 分钟没有任何事件, 也视为断链
+            if last and time.time() - last > 120.0:
+                return False
         return bool(self._connected)
 
     def _cache_static(self, ok):

@@ -165,3 +165,17 @@ def test_start_accept_statuses_include_wash_and_base_station():
     assert "work_status_wash_mop" in START_ACCEPT_STATUSES
     assert "work_status_base_station" in START_ACCEPT_STATUSES
     assert "work_status_collect_dust" in START_ACCEPT_STATUSES
+
+
+def test_parse_clean_area_line():
+    from core.loop_clean import parse_clean_area_line
+    state = {}
+    assert parse_clean_area_line("get unclean area = 11.157500", state)
+    assert state["unclean_m2"] == 11.16
+    assert parse_clean_area_line(
+        "clean_node.cpp:1532 unclean_area=[1115] total_area=[83] "
+        "unclean_area_percent_=[11]", state)
+    assert state["total_m2"] == 83
+    assert state["unclean_m2"] == 11.15
+    assert state["clean_m2"] == 71.85
+    assert state["percent"] == 11

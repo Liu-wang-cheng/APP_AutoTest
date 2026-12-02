@@ -11,6 +11,15 @@ from core.apos.mcu import McuStream
 from core.apos.stream import UploadStream
 
 
+def _merge_paths(paths, stream):
+    """测试重连时保留共享流原有订阅, 别把设备页曲线路径挤掉。"""
+    merged = list(paths or [])
+    for path in list(getattr(stream, "_paths", None) or []):
+        if path not in merged:
+            merged.append(path)
+    return merged
+
+
 def status(st):
     """当前 CleanAppStatus 字符串."""
     v = st.values().get("/CleanTask/CleanAppStatus")
@@ -50,7 +59,10 @@ def open_test_io(ip, stream=None, mcu=None, paths=None, attempts=3,
         connected = False
         for _ in range(max(1, int(attempts))):
             try:
-                if st.start(ip, paths, **start_kwargs):
+                # 复用共享句柄时保留设备页的宽订阅; 否则测试一重连,
+                # 主动轮速度等曲线参数就再也不推送了(用户 2026-12-02)。
+                start_paths = _merge_paths(paths, st)
+                if st.start(ip, start_paths, **start_kwargs):
                     connected = True
                     break
             except Exception:
@@ -153,7 +165,7 @@ def keepalive(st, state, log_fn, ip, paths):
         if delay:
             time.sleep(delay)
         try:
-            if st.start(ip, paths, preserve=True):
+            if st.start(ip, _merge_paths(paths, st), preserve=True):
                 state["next_try"] = 0.0
                 state["since"] = time.time()
                 log_fn("[推送] 数据流已重新订阅")
@@ -162,6 +174,8 @@ def keepalive(st, state, log_fn, ip, paths):
             pass
     cooldown = 60 if ap else 30
     state["next_try"] = time.time() + cooldown
-    log_fn("[推送] 重连未成功，%d 秒后重试%s"
-           % (cooldown, "（AP 共存）" if ap else ""))
+    err = str(getattr(st, "last_error", "") or "")
+    log_fn("[推送] 重连未成功%s，%d 秒后重试%s"
+           % ((": " + err) if err else "", cooldown,
+              "（AP 共存）" if ap else ""))
     return False

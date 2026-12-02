@@ -745,6 +745,7 @@ class DevicePage(QWidget):
         self._disconnecting = False
         self._connected = False
         self._connected_ip = ""
+        self._link_ok = True             # 推流仍活着(测试借用推流时也要反映)
         self._connecting = False
         self._current_page = 0
         self._rows = []               # [(group, item, row_index)]
@@ -5675,6 +5676,7 @@ class DevicePage(QWidget):
             #   AposClient.connect 内部会先断开旧连接; 读设备信息也在 ConnectThread 里做。
             self._connected = False
             self._connected_ip = ""
+            self._link_ok = False
             self._connect_ip = ip
             self.connect_btn.setEnabled(False)
             self.device_combo.setEnabled(False)
@@ -5713,6 +5715,7 @@ class DevicePage(QWidget):
         if not ok:
             self._connected = False
             self._connected_ip = ""
+            self._link_ok = False
             self._device_info = {}
             self._update_info_label()
             self.disconnect_btn.setEnabled(False)
@@ -5735,6 +5738,7 @@ class DevicePage(QWidget):
             return
         self._connected = True
         self._connected_ip = ip
+        self._link_ok = True
         self._remember_ip(ip)
         # ★ 重连成功后清掉「连接已断开(长时间无数据)」旧提示(用户 2026-11-27)
         self._relink_left = 0
@@ -5866,6 +5870,7 @@ class DevicePage(QWidget):
     def _disconnect_done(self):
         self._disconnecting = False
         self._disconnect_thread = None
+        self._link_ok = False
         self.connect_btn.setEnabled(True)
         self.disconnect_btn.setEnabled(False)
         self.connectionChanged.emit(False, "")
@@ -5884,7 +5889,7 @@ class DevicePage(QWidget):
         btn = getattr(self, "connect_btn", None)
         if btn is None:
             return
-        same = (self.connected
+        same = (self.connected and self._link_ok
                 and self._selected_ip() == self._connected_ip)
         text = ("连接中…" if self._connecting
                 else "已连接" if same else "连接")
@@ -6067,6 +6072,7 @@ class DevicePage(QWidget):
         if not self._connected:
             return
         log.warning("[连接] 参数链路已断开, 界面切换为未连接")
+        self._link_ok = False
         self.status_label.setText("连接已断开（长时间无数据）")
         self.status_label.setStyleSheet("color:#dc2626;")
         self._relink_left = self.RELINK_MAX_TRIES
@@ -6096,8 +6102,25 @@ class DevicePage(QWidget):
         except Exception:
             alive = True
         if not alive:
+            if getattr(self._service, "_stream_paused", False):
+                # 测试借用推流期间, 只更新界面断开状态, 不要 disconnect 去抢
+                # 测试正在用的 UploadStream
+                if self._link_ok:
+                    self._link_ok = False
+                    self.status_label.setText("连接已断开（测试会话中断）")
+                    self.status_label.setStyleSheet(
+                        "color:#dc2626;font-size:11px;")
+                    self._sync_connect_btn()
+                return
             self._on_link_lost()
             return
+        if not self._link_ok:
+            # 推流恢复: 把右上角/按钮同步回"已连接"
+            self._link_ok = True
+            self.status_label.setText(f"已连接 {self._connected_ip}")
+            self.status_label.setStyleSheet(
+                "color:#16a34a;font-size:11px;")
+            self._sync_connect_btn()
         try:
             snap = self._service.latest()
         except Exception:

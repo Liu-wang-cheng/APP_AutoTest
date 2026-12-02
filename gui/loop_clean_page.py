@@ -269,7 +269,7 @@ class LoopCleanPage(MapCacheMixin, QWidget):
                 ("combo", "当前组合"), ("battery", "电量"),
                 ("status", "状态"), ("round", "当前轮次"),
                 ("rounds", "已完成轮次"), ("round_time", "本轮时长"),
-                ("errors", "报错次数"))):
+                ("area", "清扫面积"), ("errors", "报错次数"))):
             cap = QLabel(label)
             cap.setStyleSheet("color:#94a3b8;font-size:11px;")
             val = QLabel("—")
@@ -779,6 +779,9 @@ class LoopCleanPage(MapCacheMixin, QWidget):
         self.metrics["round_time"].setText(
             _fmt_duration(s.get("round_seconds") or 0))
         self.metrics["errors"].setText(str(s.get("errors") or 0))
+        area = s.get("clean_area_m2")
+        self.metrics["area"].setText(
+            ("%.2f m²" % area) if isinstance(area, (int, float)) else "—")
         if status:
             self.state_label.setText("● " + _status_label(status))
             color = "#16a34a" if "clean" in status else "#2563eb"

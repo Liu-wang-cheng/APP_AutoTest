@@ -103,6 +103,8 @@ class UploadStream:
         self._keepalive_thread = None
         #: 最近一次 IO 时间; 看门狗不在长时间分块读(如地图包)中途重建会话
         self._last_io = 0.0
+        #: 最近一次 start 失败原因(给测试看门狗日志用, 不抛异常)
+        self.last_error = ""
 
     # ── 生命周期 ──
     @property
@@ -122,10 +124,13 @@ class UploadStream:
     def _start(self, ip, paths, preserve=False, auto_restart=False):
         # ★ 内部重建不能走 stop(): 它会置 _keepalive_stop, 使看门狗线程在
         #   一次重连失败后永久退出。显式的 stop() 仍然会置位。
+        self.last_error = ""
         self._stop_locked(clear=not preserve)
         self._auto_restart = bool(auto_restart)
         paths = [str(p) for p in (paths or []) if p]
         if not ip or not paths or not self._license:
+            self.last_error = ("参数不完整(ip/订阅路径/license)"
+                               if not self._license else "参数不完整(ip/订阅路径)")
             return False
         self._ip = str(ip)
         # ★ 订阅路径先记下来: 初始化失败时也要保留, 否则看门狗后续的
@@ -135,15 +140,18 @@ class UploadStream:
         try:
             client, bp = self._load_api()
         except Exception as e:
+            self.last_error = "加载 SDK 失败: %s" % e
             log.info(f"[上传流] 不可用(BinpackCLR 缺失或加载失败): {e}")
             return False
         try:
             handle = client.AposSdkInit(self._license.encode("utf-8"),
                                         str(ip).encode("utf-8"))
         except Exception as e:
+            self.last_error = "AposSdkInit 异常: %s" % e
             log.info(f"[上传流] AposSdkInit 异常: {e}")
             return False
         if handle <= 0:
+            self.last_error = "AposSdkInit 失败(handle=%s, 机器人会话未释放/网络不通)" % handle
             log.info(f"[上传流] AposSdkInit 失败: {ip}")
             return False
         self._api = (client, bp)
@@ -155,6 +163,7 @@ class UploadStream:
                       b"/AposSystem/ServiceResponse"]
             arr = (ctypes.c_char_p * len(topics))(*topics)
             if client.AposSdkSetEventSubscribe(handle, cb, arr, len(topics)) != 0:
+                self.last_error = "订阅 PropertyUpload 失败"
                 log.info("[上传流] 订阅 PropertyUpload 失败")
                 # 失败也保留旧值: 看门狗马上会重试, 界面/采样不要闪成空值
                 self.stop(clear=not preserve)
@@ -172,6 +181,7 @@ class UploadStream:
             self._root = root
             client.AposSdkSendEvent(handle, b"/AposSystem/PropertyUploadAdd", root)
         except Exception as e:
+            self.last_error = "PropertyUploadAdd 异常: %s" % e
             log.info(f"[上传流] 启动失败: {e}")
             self.stop(clear=not preserve)
             self._paths = list(paths)       # 失败也保留, 供看门狗重试

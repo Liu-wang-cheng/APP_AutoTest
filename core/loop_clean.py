@@ -231,6 +231,37 @@ def _fault_cn(event):
         return event
 
 
+def parse_clean_area_line(line, state):
+    """从机器人日志解析清扫面积, 更新 state 并返回是否有新数据。
+
+    `get unclean area = 11.157500` 是剩余面积(m²);
+    `unclean_area=[1115] total_area=[83] unclean_area_percent_=[11]`
+    中 unclean 以 0.01m² 为单位, total 为整数 m²。
+    """
+    updated = False
+    m = re.search(r"get unclean area\s*=\s*([\d.]+)", line)
+    if m:
+        try:
+            state["unclean_m2"] = round(float(m.group(1)), 2)
+            updated = True
+        except ValueError:
+            pass
+    m = re.search(
+        r"unclean_area=\[(\d+)\]\s+total_area=\[(\d+)\]"
+        r"\s+unclean_area_percent_=\[(\d+)\]", line)
+    if m:
+        try:
+            unclean = int(m.group(1)) / 100.0
+            total = int(m.group(2))
+            state.update(unclean_m2=round(unclean, 2), total_m2=total,
+                         percent=int(m.group(3)),
+                         clean_m2=round(max(0.0, total - unclean), 2))
+            updated = True
+        except ValueError:
+            pass
+    return updated
+
+
 def run_loop_clean(ip, combos, clean_battery=30, recharge_battery=20,
                    max_rounds=0, sample_interval=15.0,
                    out_dir=None, log_fn=None, stop_event=None,
@@ -278,6 +309,9 @@ def run_loop_clean(ip, combos, clean_battery=30, recharge_battery=20,
     applied = {"mode": None, "fan": None, "water": None}
     ka = {"last_restart": 0.0, "since": time.time()}
     last_mcu_ts = time.time()
+    #: 清扫面积(机器人日志: total_area/unclean_area 单位 m²)
+    area_state = {"total_m2": None, "unclean_m2": None,
+                  "clean_m2": None, "percent": None}
     last_state_ts = 0.0
     current = None
     combo_idx = 0
@@ -285,6 +319,7 @@ def run_loop_clean(ip, combos, clean_battery=30, recharge_battery=20,
     last_retry = 0.0
     last_charge_try = 0.0
     last_wait_note = 0.0
+    last_status_log = 0.0
     last_status = ""
     location_ok = False      # 本轮是否收到「定位成功，继续清扫」事件
     zone_used = set()        # 本次是否下发过临时划区(结束时清掉)
@@ -353,6 +388,9 @@ def run_loop_clean(ip, combos, clean_battery=30, recharge_battery=20,
         for _t, line in mcu.log_since(last_mcu_ts):
             if "clean_location_success" in line:
                 location_ok = True
+            # 清扫面积: get unclean area = 11.157500(m²), 以及
+            # clean_node: unclean_area=[1115] total_area=[83] percent=[11]
+            parse_clean_area_line(line, area_state)
             ev = fault_event_from_log_line(line)
             if ev:
                 items = result["errors"]
@@ -562,6 +600,19 @@ def run_loop_clean(ip, combos, clean_battery=30, recharge_battery=20,
                 last_status = status
             capture_faults(current["no"] if current else None)
 
+            if now - last_status_log >= 60:
+                last_status_log = now
+                _log("[状态] 第 %s 轮 电量 %s 状态 %s 本轮已扫 %s 累计 %s "
+                     "清扫面积 %s 报错 %d"
+                     % (current["no"] if current else "-",
+                        _pct_text(battery), _status_label(status) or "未知",
+                        _fmt_duration((now - current["start_ts"])
+                                      if current else 0),
+                        _fmt_duration(result.get("clean_seconds", 0)),
+                        ("%.2f m²" % area_state["clean_m2"])
+                        if area_state.get("clean_m2") is not None else "—",
+                        len(result["errors"])))
+
             if on_state is not None and now - last_state_ts >= 1.0:
                 last_state_ts = now
                 on_state({
@@ -573,6 +624,7 @@ def run_loop_clean(ip, combos, clean_battery=30, recharge_battery=20,
                     if current else 0,
                     "errors": len(result["errors"]),
                     "total_seconds": result.get("clean_seconds", 0),
+                    "clean_area_m2": area_state.get("clean_m2"),
                 })
 
             # ── 清扫中 ──

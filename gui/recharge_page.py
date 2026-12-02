@@ -6,24 +6,25 @@
 """
 import math
 import os
+import threading
 import time
 from collections import deque
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import (QPointF, QRectF, Qt, QThread, QTimer, QUrl,
+                            Signal)
 from PySide6.QtGui import (QColor, QDesktopServices, QFont, QPainter,
                            QPalette, QPen, QPolygonF)
 from PySide6.QtWidgets import (QCheckBox, QHBoxLayout, QHeaderView, QLabel,
-                               QPlainTextEdit, QPushButton, QSpinBox,
-                               QSplitter, QTableWidget, QTableWidgetItem,
-                               QVBoxLayout, QWidget)
+                               QMessageBox, QPlainTextEdit, QPushButton,
+                               QSpinBox, QSplitter, QTableWidget,
+                               QTableWidgetItem, QVBoxLayout, QWidget)
 
 from core.apos.status import CHARGING_STATUSES
 from core.driver import BASE_DIR, REPORT_SUBDIRS
+from core.apos.test_runtime import pick_shared_io
+from core.recharge import (ANGLES, COLLI_PATHS, DISTS, IR_DATA_PATHS,
+                           ORIENTS, TIMEOUT_REASON, run_recharge_test)
 
-ANGLES = (0, 45, 90, 135, 180)
-DISTS = (1.0, 2.0)
-#: 每个点位的三个朝向(相对"前=背对基站"的偏移角, 屏幕坐标)
-ORIENTS = (("左", 90.0), ("前", 0.0), ("右", -90.0))
 ROOM_W, ROOM_H = 5.0, 3.0              # m
 PASS_COLOR = QColor("#22c55e")
 FAIL_COLOR = QColor("#ef4444")
@@ -32,8 +33,6 @@ RUN_COLOR = QColor("#f59e0b")       # 测试中: 黄色(与 ORANGE 一致)
 ORANGE = QColor("#f59e0b")
 TXT = QColor("#1e293b")
 SUB = QColor("#64748b")
-#: 单点位回充超时(工具判定时限, 默认 180s); 报告与界面的结果都写这个值
-TIMEOUT_REASON = "回充超时"
 
 class BaseLightStatus:
     """点位图/红外图共用的基站灯状态: 灰=未测试, 黄=测试中, 绿=充电."""
@@ -71,17 +70,7 @@ IR_DIRECTION_BITS = (
     (0x80, "远近"),
 )
 
-#: 8 路红外接收头: APOS 路径按 set_signals 参数顺序
-IR_DATA_PATHS = (
-    "/IrRecvLeft/Data",
-    "/IrRecvFrontLeft/Data",
-    "/IrRecvFrontRight/Data",
-    "/IrRecvRight/Data",
-    "/IrRecvBackLeft/Data",
-    "/IrRecvBackRight/Data",
-    "/IrRecvLeftTwo/Data",
-    "/IrRecvRightTwo/Data",
-)
+#: 8 路红外接收头路径从 core.recharge 复用
 
 
 def decode_ir_direction(value):
@@ -126,6 +115,11 @@ class RechargeMapView(QWidget):
 
     def set_current(self, angle, dist, orient):
         self._current = case_key(angle, dist, orient)
+        self.update()
+
+    def clear_current(self):
+        self._current = None
+        self.update()
         self._sync_testing()
         self.update()
 
@@ -859,6 +853,64 @@ class RechargeCollisionView(QWidget):
         p.end()
 
 
+class RechargeWorker(QThread):
+    """回充测试执行线程: 30 点位导航 → 回充 → 信号/碰撞统计。"""
+
+    log_line = Signal(str)
+    state = Signal(dict)
+    finished_run = Signal(bool, str, str)
+
+    def __init__(self, ip, retries=3, timeout=180.0, build_map=False,
+                 peer=None, stream=None, parent=None):
+        super().__init__(parent)
+        self._ip = ip
+        self._retries = int(retries)
+        self._timeout = float(timeout)
+        self._build_map = bool(build_map)
+        self._peer = peer
+        self._stream = stream
+        self._stop = threading.Event()
+
+    def stop(self):
+        self._stop.set()
+
+    def run(self):
+        peer_paused = False
+        try:
+            if self._peer is not None:
+                try:
+                    peer_paused = bool(self._peer.pause_param_stream())
+                except Exception:
+                    peer_paused = False
+            if self._peer is not None:
+                try:
+                    use_stream, use_mcu = self._peer.test_io(self._stream)
+                except Exception:
+                    use_stream, use_mcu = pick_shared_io(self._stream)
+            else:
+                use_stream, use_mcu = pick_shared_io(self._stream)
+            result, base, _report = run_recharge_test(
+                self._ip, nav_retries=self._retries,
+                timeout=self._timeout, build_map=self._build_map,
+                log_fn=self.log_line.emit, stop_event=self._stop,
+                on_state=self.state.emit, stream=use_stream, mcu=use_mcu)
+            ok = bool(result.get("completed"))
+            cases = result.get("cases") or []
+            passed = sum(1 for c in cases if c.get("result") == "通过")
+            msg = "完成 %d 个点位，通过 %d" % (len(cases), passed)
+            if not ok:
+                msg += "；未完成: %s" % (result.get("end_reason") or "异常")
+            self.finished_run.emit(ok, msg, base)
+        except Exception as e:
+            self.finished_run.emit(False, "启动失败: %s" % e, "")
+        finally:
+            if peer_paused:
+                try:
+                    self._peer.resume_param_stream()
+                except Exception:
+                    pass
+
+
 class RechargePage(QWidget):
     """回充测试页(点位图 + 30 个用例 + 日志)。"""
 
@@ -869,6 +921,8 @@ class RechargePage(QWidget):
         self.device = device
         self._rows = {}
         self._live_last = None
+        self._report = ""
+        self.worker = None
         self._build_ui()
         self._fill_table()
         # 红外实时监测: 复用设备页的 APOS 推送缓存(不能新建第二条 SDK 会话)。
@@ -1046,14 +1100,124 @@ class RechargePage(QWidget):
                     row += 1
 
     def _on_start(self):
-        self._append("[提示] 回充测试执行流程正在接入；当前版本先展示点位图与用例表。")
-        self._append("[提示] 已具备: 建图/导航重试/原地转向/删图回充/红外对桩/碰撞统计。")
+        if self.is_running():
+            return
+        dev = self.device
+        ip = ""
+        if dev is not None:
+            ip = str(getattr(dev, "connected_ip", "") or "").strip()
+            if not ip:
+                try:
+                    ip = str(dev._selected_ip() or "").strip()
+                except Exception:
+                    ip = ""
+        if not ip:
+            QMessageBox.warning(self, "未填写 IP",
+                                "请先在设备页连接或选择扫地机 IP。")
+            return
+        if dev is not None and not getattr(dev, "connected", False):
+            if QMessageBox.question(
+                    self, "未连接扫地机",
+                    "当前还没有连接扫地机（只填了 IP）。\n"
+                    "开始后会自行尝试连接该 IP，是否继续？") \
+                    != QMessageBox.Yes:
+                return
+        self._report = ""
+        self._fill_table()
+        self.table.setEnabled(False)
+        self.start_btn.setEnabled(False)
+        self.stop_btn.setEnabled(True)
+        self.map_view.clear()
+        self.ir_view.clear()
+        self.colli_view.clear()
+        self._append("[启动] 回充测试: %s，%d 个点位"
+                     % (ip, len(ANGLES) * len(DISTS) * len(ORIENTS)))
+        self.worker = RechargeWorker(
+            ip, retries=self.retry_spin.value(),
+            timeout=float(self.timeout_spin.value()),
+            build_map=self.build_map_chk.isChecked(), peer=dev,
+            stream=(dev.shared_stream() if dev is not None else None))
+        self.worker.log_line.connect(self._append)
+        self.worker.state.connect(self._on_state)
+        self.worker.finished_run.connect(self._on_finished)
+        self.worker.start()
+        self.runningChanged.emit(True)
 
     def _on_stop(self):
-        self._append("[停止] 当前没有运行中的回充测试。")
+        if not self.is_running():
+            return
+        if QMessageBox.question(
+                self, "确认停止",
+                "确定要停止当前回充测试？") != QMessageBox.Yes:
+            return
+        self._append("[停止] 正在结束当前测试…")
+        self.stop_btn.setEnabled(False)
+        self.worker.stop()
 
-    def _set_row(self, row, ok, seconds, colli_dir, colli_cnt, reason=""):
-        nav = QTableWidgetItem("通过" if ok else "失败")
+    def is_running(self):
+        return self.worker is not None and self.worker.isRunning()
+
+    def _on_state(self, s):
+        kind = s.get("kind")
+        if kind == "ir":
+            vals = s.get("values") or []
+            if vals:
+                self.update_ir_signals(*vals)
+            return
+        if kind == "colli":
+            vals = s.get("values") or {}
+            self.update_collision_signals(
+                left=vals.get("左"), right=vals.get("右"),
+                front_left=vals.get("左前"), front_right=vals.get("右前"))
+            return
+        if kind != "point":
+            return
+        row = s.get("row") or {}
+        idx = int(s.get("index") or 0)
+        row_idx = idx
+        angle = row.get("angle")
+        dist = row.get("dist")
+        orient = row.get("orient")
+        if s.get("phase") == "run":
+            self.map_view.set_current(angle, dist, orient)
+            self.map_view.set_status(angle, dist, orient, "run")
+            self._set_cell(row_idx, 3, "进行中", RUN_COLOR)
+            self._set_cell(row_idx, 4, "测试中", RUN_COLOR)
+            self.clear_signals()
+        else:
+            ok = row.get("result") == "通过"
+            nav = row.get("nav") or ("通过" if ok else "失败")
+            self._set_row(row_idx, ok, row.get("seconds") or 0.0,
+                          row.get("colli_dir") or "",
+                          row.get("colli_cnt") or 0,
+                          row.get("reason") or "", nav_text=nav)
+            self.map_view.set_status(angle, dist, orient, ok)
+            self.map_view.clear_current()
+
+    def _set_cell(self, row, col, text, color=None):
+        item = QTableWidgetItem(str(text))
+        item.setTextAlignment(Qt.AlignCenter)
+        if color is not None:
+            item.setForeground(color)
+        self.table.setItem(row, col, item)
+
+    def _on_finished(self, ok, message, base):
+        self._report = base or ""
+        self.start_btn.setEnabled(True)
+        self.stop_btn.setEnabled(False)
+        self.table.setEnabled(True)
+        self.map_view.clear_current()
+        self._append("[结束] %s %s" % ("完成" if ok else "未完成", message))
+        if base:
+            self._append("[报告] %s" % base)
+        self.worker = None
+        self.runningChanged.emit(False)
+        if not ok and not base:
+            QMessageBox.critical(self, "回充测试启动失败", message)
+
+    def _set_row(self, row, ok, seconds, colli_dir, colli_cnt, reason="",
+                 nav_text=None):
+        nav = QTableWidgetItem(nav_text or ("通过" if ok else "失败"))
         # 超时不是导航失败, 结果列要直接显示「回充超时」(用户 2026-12-01)
         res_text = "通过" if ok else (TIMEOUT_REASON if reason == TIMEOUT_REASON
                                       else "失败")
@@ -1108,13 +1272,24 @@ class RechargePage(QWidget):
                 vals.append(int(str(value).strip()))
             except (TypeError, ValueError):
                 vals.append(None)
-        if all(v is None for v in vals):
-            return
-        tup = tuple(vals)
-        if tup == self._live_last:
-            return
-        self._live_last = tup
-        self.update_ir_signals(*vals)
+        if not all(v is None for v in vals):
+            tup = tuple(vals)
+            if tup != self._live_last:
+                self._live_last = tup
+                self.update_ir_signals(*vals)
+        colli = {}
+        for name, path in COLLI_PATHS:
+            value = ok.get(path)
+            if isinstance(value, dict):
+                value = value.get("WorkState")
+            try:
+                colli[name] = int(value) if value is not None else None
+            except (TypeError, ValueError):
+                colli[name] = None
+        if any(v is not None for v in colli.values()):
+            self.update_collision_signals(
+                left=colli.get("左"), right=colli.get("右"),
+                front_left=colli.get("左前"), front_right=colli.get("右前"))
 
     def update_ir_signals(self, left=None, front_left=None, front_right=None,
                           right=None, back_left=None, back_right=None,
