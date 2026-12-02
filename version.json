@@ -1,8 +1,8 @@
 {
-  "version": "2.0.53",
-  "sha256": "a95b52783c57f6881ce1379e0f73e3eaceaec0d9882932962cfd93f1a80df003",
-  "download_url": "https://github.com/Liu-wang-cheng/APP_AutoTest/releases/download/v2.0.53/AutoTest_v2.0.53.zip",
+  "version": "2.0.54",
+  "sha256": "90572cc7e541b48c13c3b899422b0bf94cb4b73ef836acdcdfbaa1368a75747b",
+  "download_url": "https://github.com/Liu-wang-cheng/APP_AutoTest/releases/download/v2.0.54/AutoTest_v2.0.54.zip",
   "release_date": "2026-12-02",
-  "release_notes": "### 修复\n\n- **OTA 更新崩溃/回滚**: 更新退出前先摘掉 GUI 日志桥，修复\n  `logging → QObject.emit` 的访问冲突；替换脚本改为等待新版本写下的\n  `_update_ok.txt` 启动标记（探测 8→30 秒），新版本启动稍慢或被杀软扫描时\n  不再被误判为失败并回滚。\n- **config.yaml 首次生成**: 调整 bootstrap 顺序，打包版（含 Nuitka）缺少\n  `config/config.yaml` 时从模板生成；源码/测试环境仍保持 no-op。\n- **RapidOCR 打包**: 增加 rapidocr 裸模块别名，修复部分打包方式下\n  `No module named 'ch_ppocr_v3_det'` 导致 OCR 兜底不可用。\n\n### 新增\n\n- **续航测试水泵 ADC 基线监测**: 订阅 `/SwitchsPump/CheckAdc`，以泵窗口外的\n  空闲中位数为基线，判断泵窗口内是否相对上升；Markdown/Excel 报告新增\n  「水泵 ADC 监测（相对空闲基线）」。超声波避障停泵/ADC 回到静态值属正常，\n  仅统计不判失败。\n\n### 优化\n\n- **续航报告水量**: 水泵参数只保留当前挡位，出水时间/周期与出水量同表；\n  水量挡位变化补上「转场」记录；洗拖布/洗拖布暂停等状态统一显示中文。\n- **OTA 进度显示**: 进度只在顶部导航条中间显示，不再写入自动化测试页状态栏/\n  运行日志；该提示字体 11px→12px。",
+  "release_notes": "### 新增\n\n- **Nuitka 加固打包（方案1）**: 保持旧 OTA 的 `AutoTest.exe + _internal\\`\n  目录布局；`AutoTest.exe` 是轻量启动器，真实程序 `_internal\\AutoTest.exe`\n  由 Nuitka 编译，运行时通过 `AUTOTEST_DATA_DIR` 指向程序根，用户数据\n  (config/Test_cases/Test_preconditions/Test_img/reports/log) 仍在外层，\n  更新时不会被覆盖。\n- **重定位测试到点导航**: 第一步改为 `move_target` 导航（取 app_sweeper2\n  进程号、底盘 NORMAL、到点 ≤0.25m 后停止导航），到点后再开始清扫；\n  首点也走完整重定位流程。区域不可达自动换点，地图标记同步更新；\n  定位成功后新增地图一致性校验与「导航点偏移」判定/报告列。\n\n### 修复\n\n- **续航/循环清扫回充触发**: 洗拖布、集尘、烘干、对桩、充电等已在基站的\n  状态不再误发 `find_charger`；等待满电日志只在电量变化时打印。\n- **续航超时**: 单组合、总任务和开测前等满电的超时都会随充电升电自动\n  延长，低电充电几小时不再被固定 8 小时误杀。\n- **续航故障恢复**: 故障状态优先下发 `continue_clean` 继续原清扫任务，\n  失败才重启；修正恢复日志文案、双百分号和单独下发水量时误显示转速。\n- **出水量统计**: `UpdateWaterVolume` 的 `shm` 是固定值(90)，现在按\n  `increment` 累加实际出水量；出水记录逐条回填泵 ADC 上升结果，\n  报告可核对每次出水与泵电流启动。\n- **日志目录**: 应用日志、崩溃日志和测试运行日志统一迁到程序根 `log/`，\n  不再放进测试报告目录；`log` 已加入 OTA 用户数据保护清单。\n- **测试页交互**: 续航/循环清扫运行中组合勾选框置灰；收窄运行日志区，\n  给组合表留出更多显示空间。\n\n### 变更\n\n- 程序图标更换为桌面 `robot-icon.png` 的圆角无外描边版本。",
   "min_version": "1.0"
 }
