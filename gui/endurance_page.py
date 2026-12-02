@@ -268,9 +268,15 @@ class EndurancePage(MapCacheMixin, QWidget):
         btns.addWidget(self.start_btn)
         btns.addWidget(self.stop_btn)
         btns.addStretch(1)
-        self.state_label = QLabel("● 空闲")
+        self.state_label = QLabel("")
         self.state_label.setStyleSheet("color:#64748b;")
         btns.addWidget(self.state_label)
+        btns.addSpacing(8)
+        self.open_report_btn = QPushButton("打开续航测试报告目录")
+        self.open_report_btn.setObjectName("enduranceActionBtn")
+        self.open_report_btn.clicked.connect(self._open_report)
+        self.open_report_btn.setToolTip("打开续航测试报告目录")
+        btns.addWidget(self.open_report_btn)
         root.addLayout(btns)
 
         card = QFrame()
@@ -301,22 +307,16 @@ class EndurancePage(MapCacheMixin, QWidget):
         self.log.setMaximumBlockCount(5000)
         root.addWidget(self.log, 1)
 
-        bottom = QHBoxLayout()
-        self.open_report_btn = QPushButton("打开续航测试报告目录")
-        self.open_report_btn.setObjectName("enduranceActionBtn")
-        self.open_report_btn.clicked.connect(self._open_report)
-        bottom.addWidget(self.open_report_btn)
-        bottom.addStretch(1)
-        root.addLayout(bottom)
-
     # ── 组合表 ──
     CLEAN_TYPES = (("全局清扫", "total"), ("定点清扫", "point"),
                    ("选区清扫", "rooms"), ("划区清扫", "zones"))
 
     def _restore_defaults(self):
         self.table.setRowCount(0)
+        # ★ 默认组合列出但不启用, 与循环清扫页一致(用户 2026-12-01):
+        #   新用户先自己勾选要测的组合, 避免一次误跑全部 8 条。
         for mode, fan, water in DEFAULT_COMBOS:
-            self._add_row(mode, fan, water, checked=True)
+            self._add_row(mode, fan, water, checked=False)
         self._select_all_next = True
         if hasattr(self, "all_btn"):
             self.all_btn.setText("全选")

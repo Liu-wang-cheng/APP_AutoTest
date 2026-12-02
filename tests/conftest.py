@@ -57,6 +57,7 @@ BASE_DIR_MODULES = (
     "gui.endurance_page",
     "gui.loop_clean_page",
     "gui.main_window",
+    "gui.recharge_page",
     "gui.step_card",
     "gui.style",
 )

@@ -63,6 +63,7 @@ REPORT_SUBDIRS = {
     "fault": "灯显语音测试报告",
     "loop": "循环清扫",
     "reloc": "重定位测试报告",
+    "recharge": "回充测试报告",
     "log": "log",
 }
 

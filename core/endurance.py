@@ -7,7 +7,10 @@
   3. 清扫到低电量（默认 20%）自动回充为止；
   4. 若提前清扫完成但电量充足（> 低电阈值），自动重新开始清扫，
      续航时间从开始清扫到低电回充（含转场/重定位/越坎）；
-  5. 每 15 秒采样一次，输出每 10% 电量节点与完整报告。
+  5. 电量充足时触发回充/回洗（仅扫模式回充也打断）、或基站报错/基站任务
+     暂停，主动打断回站/回洗并重新下发清扫（不等人工解除），直到低电回充
+     （用户 2026-12-02）；
+  6. 每 15 秒采样一次，输出每 10% 电量节点与完整报告。
 """
 import csv
 import json
@@ -51,7 +54,8 @@ RETURN_STATUSES = frozenset({
 #: 电量充足时这些状态都不能停，必须立即重新开始清扫
 RESTART_STATUSES = RETURN_STATUSES | {
     "work_status_idle", "work_status_dormant",
-    "work_status_base_station", "work_status_collect_dust",
+    "work_status_base_station", "work_status_base_station_pause",
+    "work_status_collect_dust",
     "work_status_dry_mop", "work_status_wash_mop",
 }
 #: 拖地类模式：清扫中途会回站洗拖布，期间不能当「提前完成」重启任务
@@ -74,6 +78,83 @@ WASH_RESUME_TIMEOUT = 10 * 60
 def is_wash_wait(mode, status):
     """是否是「拖地回站洗拖布」的等待状态（不是任务完成/低电回充）。"""
     return mode in MOP_MODES and status in WASH_STATUSES
+
+
+#: 电量充足时, 拖地模式一触发回充/回洗就打断, 立即重新清扫(用户 2026-12-02)
+INTERRUPT_STATUSES = RETURN_STATUSES | frozenset({
+    "work_status_base_station", "work_status_collect_dust",
+    "work_status_wash_mop",
+})
+#: 基站报错/卡在基站暂停: 电量充足时结束基站任务并继续清扫(用户 2026-12-02)
+STATION_RECOVER_STATUSES = frozenset({
+    "work_status_error", "work_status_base_station_pause",
+})
+
+
+def should_interrupt_return(mode, status, battery, low_battery, margin=2):
+    """电量充足时, 触发回充/回洗要打断并重新清扫。
+
+    · 仅扫模式: 中途回充也打断(用户 2026-12-02);
+    · 扫拖类模式: 回充/回洗/回站任务都打断。
+
+    电量未知(-1)或已接近低电阈值时返回 False —— 低电回充是要等它结束的。
+    """
+    if battery < 0 or battery <= int(low_battery) + int(margin):
+        return False
+    if mode in MOP_MODES:
+        return status in INTERRUPT_STATUSES
+    return status in RETURN_STATUSES
+
+
+def should_recover_station(status, battery, low_battery, margin=2):
+    """电量充足时, 基站报错/基站任务暂停也要主动结束基站任务继续清扫。
+
+    ★ 用户 2026-12-02: 扫拖续航中途基站报错, 没人人工解除时机器人一直停在
+      基站, 续航任务就完不成了。这里按状态主动恢复, 不依赖人工。
+    """
+    if battery < 0 or battery <= int(low_battery) + int(margin):
+        return False
+    return status in STATION_RECOVER_STATUSES
+
+
+def is_station_fault_event(event):
+    """基站侧报错事件(用于报告留痕; 之前 is_fault_event 不收这类事件)。"""
+    e = str(event or "").lower()
+    if "station" not in e:
+        return False
+    return any(k in e for k in ("error", "fault", "block", "short", "open",
+                                "not_in", "out", "full", "stuck",
+                                "detergent", "no_"))
+
+
+def interrupt_return(svc, status):
+    """打断回充/回洗/基站任务, 让后面的重新清扫能下发。
+
+    · 回充中: 取消找桩;
+    · 洗拖布/基站任务/基站暂停/故障: 结束洗拖布并停止当前任务节点。
+    """
+    sent = False
+
+    def _send(topic, event):
+        nonlocal sent
+        try:
+            if svc.post_event(topic, event):
+                sent = True
+        except Exception:
+            pass
+
+    if status in RETURN_STATUSES or status == "work_status_error":
+        _send("/event/task_manager", "stop_find_charger")
+    if status in ("work_status_wash_mop", "work_status_base_station",
+                  "work_status_base_station_pause",
+                  "work_status_error"):
+        _send("/event/onboard_ui", "stop_wash_mop")
+    if status in ("work_status_wash_mop", "work_status_base_station",
+                  "work_status_base_station_pause",
+                  "work_status_collect_dust", "work_status_error"):
+        _send("/event/task_manager", "stop_clean")
+        _send("/event/task_manager", "app_sweeper_stop_clean")
+    return sent
 
 
 SETTING_CHANNELS = ("mode", "fan", "water")
@@ -966,6 +1047,9 @@ def render_report(result):
     lines.append("- 回充时状态：%s" % result.get("return_status", ""))
     lines.append("- 提前完成自动重启次数：%s"
                  % result.get("restarts", 0))
+    if result.get("interrupts"):
+        lines.append("- 打断回充/回洗与基站异常恢复次数：%s"
+                     % result.get("interrupts"))
     if result.get("water_total_ml"):
         lines.append("- 总出水量：%.2f mL" % float(result["water_total_ml"]))
     if result.get("fan_user_observed") is not None:
@@ -1478,6 +1562,7 @@ def run_endurance(ip, mode="sweepOnly", fan_level=4, water_level=0,
         wash_timeout_noted = False
         wash_signal_ts = 0.0       # 设备日志里最近一次回洗拖布信号
         wash_continue = False      # 回洗后进入充电/烘干，紧接着要重启清扫
+        interrupt_guard = 0.0      # 打断回充/回洗/基站任务的限频
         return_battery = None
         end_reason = ""
         last_mcu_ts = time.time()
@@ -1521,7 +1606,8 @@ def run_endurance(ip, mode="sweepOnly", fan_level=4, water_level=0,
             cleaning = status in CLEAN_STATUSES
 
             # 拖地模式中途会回站洗拖布：这个 back_charge/wash_mop 不是任务完成，
-            # 也不是低电回充，等机器人自动继续清扫；超过等待上限才按提前完成处理。
+            # 也不是低电回充。电量充足时不再等它回站/回充, 直接打断并重新清扫;
+            # 电量接近低电阈值时才等它自动结束(用户 2026-12-02)。
             if cleaning:
                 if wash_since is not None and t0 is not None:
                     event("回洗完成", "已自动继续清扫（回站 %s）"
@@ -1529,6 +1615,27 @@ def run_endurance(ip, mode="sweepOnly", fan_level=4, water_level=0,
                     wash_since = None
                     wash_timeout_noted = False
                     apply_settings()   # 回洗后确认挡位还生效（没变化就不重发）
+            elif (t0 is not None
+                  and (should_recover_station(status, battery, low_battery)
+                       or should_interrupt_return(mode, status, battery,
+                                                  low_battery))
+                  and now - interrupt_guard > 10):
+                # 电量充足: 回充/回洗/基站报错都不等人工, 结束回站任务继续清扫
+                interrupt_guard = now
+                wash_since = None
+                wash_timeout_noted = False
+                wash_continue = False
+                result["interrupts"] = result.get("interrupts", 0) + 1
+                if status == "work_status_base_station_pause":
+                    why = "基站任务暂停恢复"
+                elif status == "work_status_error":
+                    why = "异常恢复继续清扫"
+                else:
+                    why = "打断回充/回洗"
+                event(why, "%s%% 状态 %s，结束回站/基站任务并重新下发清扫"
+                      % (_pct_text(battery), status or "未知"))
+                interrupt_return(svc, status)
+                time.sleep(1)
             elif t0 is not None and is_wash_wait(mode, status):
                 if wash_since is None:
                     wash_since = now
@@ -1609,7 +1716,8 @@ def run_endurance(ip, mode="sweepOnly", fan_level=4, water_level=0,
                     fm = re.search(
                         r"(?:Recv event_id\s+|tpc:/hardware/error id:"
                         r"|event_id:\s*|event:)([a-z][a-z0-9_]+)", line)
-                    if fm and is_fault_event(fm.group(1)):
+                    if fm and (is_fault_event(fm.group(1))
+                               or is_station_fault_event(fm.group(1))):
                         ev = fm.group(1)
                         items = result["faults"]
                         if not (items and items[-1]["event"] == ev

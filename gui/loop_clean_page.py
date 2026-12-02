@@ -241,7 +241,7 @@ class LoopCleanPage(MapCacheMixin, QWidget):
         self.stop_btn.setObjectName("stopBtn")
         self.stop_btn.setEnabled(False)
         self.stop_btn.clicked.connect(self.stop)
-        self.state_label = QLabel("● 空闲")
+        self.state_label = QLabel("")
         self.state_label.setStyleSheet("color:#475569;font-size:12px;")
         run_row.addWidget(self.start_btn)
         run_row.addWidget(self.stop_btn)

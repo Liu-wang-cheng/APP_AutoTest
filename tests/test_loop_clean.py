@@ -9,6 +9,8 @@ def test_round_done_statuses_cover_charge_dry_idle_dormant():
     assert round_done("work_status_dry_mop") is True
     assert round_done("work_status_idle") is True
     assert round_done("work_status_dormant") is True
+    # 基站任务状态只是过渡态, 不算回充成功/一轮结束(用户 2026-12-01)
+    assert round_done("work_status_base_station") is False
     assert round_done("work_status_total_clean") is False
     assert round_done("work_status_error") is False
     assert MAX_ERROR_RETRIES == 3

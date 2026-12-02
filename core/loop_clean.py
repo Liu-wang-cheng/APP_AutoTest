@@ -25,11 +25,11 @@ from core.endurance import (CLEAN_STATUSES, TASK_ACTIVE_STATUSES,
                             _status, _stream_fresh, is_wash_wait,
                             plan_settings)
 
-#: 这些状态视为「一轮清扫结束」（用户 2026-11-27）
+#: 这些状态视为「一轮清扫结束」（用户 2026-11-27）。
+#: ★ work_status_base_station 只是基站任务开始/过渡, 不算回充成功(用户 2026-12-01)。
 ROUND_DONE_STATUSES = frozenset({
     "work_status_charging", "work_status_full_charging",
     "work_status_dry_mop", "work_status_idle", "work_status_dormant",
-    "work_status_base_station",
 })
 
 MAX_ERROR_RETRIES = 3

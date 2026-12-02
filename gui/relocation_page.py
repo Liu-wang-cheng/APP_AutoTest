@@ -366,7 +366,7 @@ class RelocationPage(QWidget):
         head.addSpacing(10)
         head.addWidget(self.start_btn)
         head.addWidget(self.stop_btn)
-        self.status = QLabel("空闲")
+        self.status = QLabel("")
         self.status.setStyleSheet("color:#475569;font-size:11px;")
         head.addWidget(self.status, 1)
         root.addLayout(head)

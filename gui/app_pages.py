@@ -19,6 +19,7 @@ from gui.device_page import DevicePage
 from gui.endurance_page import EnduranceCloseFilter, EndurancePage
 from gui.loop_clean_page import LoopCleanPage, LoopCloseFilter
 from gui.relocation_page import RelocationPage, RelocCloseFilter
+from gui.recharge_page import RechargePage
 from gui.sdk_setup import ensure_sdk
 from gui.widgets import NoWheelComboBox
 _NAV_QSS = """
@@ -201,6 +202,7 @@ class PageNav(QWidget):
                            ("btn_endurance", "续航测试"),
                            ("btn_loop", "循环清扫"),
                            ("btn_reloc", "重定位测试"),
+                           ("btn_recharge", "回充测试"),
                            ("btn_fault", "灯显语音测试"),
                            ("btn_ai", "AI 配置")):
             b = QPushButton(text)
@@ -286,6 +288,7 @@ class PageNav(QWidget):
     def set_active(self, name):
         btn = {"device": self.btn_device, "endurance": self.btn_endurance,
                "loop": self.btn_loop, "reloc": self.btn_reloc,
+               "recharge": self.btn_recharge,
                "fault": self.btn_fault, "ai": self.btn_ai}.get(
                    name, self.btn_test)
         btn.setChecked(True)
@@ -567,6 +570,7 @@ def install_pages(window, test_page):
     endurance_page = EndurancePage(device=device, parent=window)
     loop_page = LoopCleanPage(device=device, parent=window)
     reloc_page = RelocationPage(device=device, parent=window)
+    recharge_page = RechargePage(device=device, parent=window)
     window.installEventFilter(
         EnduranceCloseFilter(endurance_page, parent=window))
     window.installEventFilter(
@@ -581,12 +585,13 @@ def install_pages(window, test_page):
     stack.addWidget(endurance_page)
     stack.addWidget(loop_page)
     stack.addWidget(reloc_page)
+    stack.addWidget(recharge_page)
     stack.addWidget(fault_page)
     stack.addWidget(ai_page)
     nav = PageNav()
     window.nav = nav
     pages = {"test": 0, "device": 1, "endurance": 2, "loop": 3,
-             "reloc": 4, "fault": 5, "ai": 6}
+             "reloc": 4, "recharge": 5, "fault": 6, "ai": 7}
 
     def show(name):
         idx = pages.get(name, 0)
@@ -604,6 +609,7 @@ def install_pages(window, test_page):
     nav.btn_endurance.clicked.connect(lambda: show("endurance"))
     nav.btn_loop.clicked.connect(lambda: show("loop"))
     nav.btn_reloc.clicked.connect(lambda: show("reloc"))
+    nav.btn_recharge.clicked.connect(lambda: show("recharge"))
     nav.btn_fault.clicked.connect(lambda: show("fault"))
     nav.btn_ai.clicked.connect(lambda: show("ai"))
     device.connectionChanged.connect(nav.set_device)
@@ -615,14 +621,57 @@ def install_pages(window, test_page):
         lambda running: nav.set_running(running, "loop"))
     reloc_page.runningChanged.connect(
         lambda running: nav.set_running(running, "reloc"))
+    recharge_page.runningChanged.connect(
+        lambda running: nav.set_running(running, "recharge"))
     # 灯显语音测试的「批量测试」也点亮同一个运行指示灯
     device.runningChanged.connect(
         lambda running: nav.set_running(running, "fault"))
+
+    # ★ 跨页测试互斥(用户 2026-12-01): 任一测试执行中, 其它页面的执行按钮置灰;
+    #   正在跑的页面自己管理按钮(灯显批量的按钮此时是「停止批量」, 必须保持可点)。
+    _running_sources = set()
+    _start_btns = {
+        "test": window.run_btn,
+        "endurance": endurance_page.start_btn,
+        "loop": loop_page.start_btn,
+        "reloc": reloc_page.start_btn,
+        "recharge": recharge_page.start_btn,
+        "fault": device.fault_batch_btn,
+    }
+
+    def _refresh_test_lock():
+        busy = bool(_running_sources)
+        for name, btn in _start_btns.items():
+            if not busy:
+                btn.setEnabled(True)
+            elif name == "fault" and name in _running_sources:
+                btn.setEnabled(True)       # 「停止批量」不能置灰
+            else:
+                btn.setEnabled(False)
+
+    def _bind_lock(name, signal):
+        def _on(running):
+            if running:
+                _running_sources.add(name)
+            else:
+                _running_sources.discard(name)
+            _refresh_test_lock()
+
+        signal.connect(_on)
+
+    _bind_lock("test", window.runningChanged)
+    _bind_lock("endurance", endurance_page.runningChanged)
+    _bind_lock("loop", loop_page.runningChanged)
+    _bind_lock("reloc", reloc_page.runningChanged)
+    _bind_lock("recharge", recharge_page.runningChanged)
+    _bind_lock("fault", device.runningChanged)
+    window.test_lock_state = _running_sources
     window.test_page = test_page
     window.device_page = device
     window.endurance_page = endurance_page
     window.loop_page = loop_page
     window.reloc_page = reloc_page
+    window.recharge_page = recharge_page
     window.fault_page = fault_page
     window.ai_page = ai_page
     window.pages = stack

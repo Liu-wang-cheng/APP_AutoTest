@@ -425,6 +425,85 @@ def test_suite_total_timeout_scales_with_combos():
     assert suite_total_timeout(0, 3) == 3          # 至少 1 秒，避免 0 预算
 
 
+def test_should_interrupt_return_for_mop_with_enough_battery():
+    """电量充足时, 拖地模式触发回充/回洗要打断并继续清扫(用户 2026-12-02)."""
+    from core.endurance import should_interrupt_return
+    assert should_interrupt_return("sweepMop", "work_status_back_charge", 80, 20)
+    assert should_interrupt_return("mopOnly", "work_status_wash_mop", 80, 20)
+    assert should_interrupt_return("sweepThenMop",
+                                   "work_status_base_station", 80, 20)
+    assert should_interrupt_return("sweepThenMop",
+                                   "work_status_collect_dust", 80, 20)
+    # 仅扫模式中途回充也打断(用户 2026-12-02)
+    assert should_interrupt_return("sweepOnly",
+                                   "work_status_back_charge", 80, 20)
+    assert should_interrupt_return("sweepOnly",
+                                   "work_status_go_charge", 80, 20)
+    # 仅扫没有回洗, 基站/洗拖布状态不按回洗处理
+    assert not should_interrupt_return("sweepOnly",
+                                       "work_status_wash_mop", 80, 20)
+    # 低电/接近低电阈值: 让它回充结束测试
+    assert not should_interrupt_return("sweepMop",
+                                       "work_status_back_charge", 21, 20)
+    # 电量未知不能贸然打断
+    assert not should_interrupt_return("sweepMop",
+                                       "work_status_back_charge", -1, 20)
+    assert not should_interrupt_return("sweepMop",
+                                       "work_status_total_clean", 80, 20)
+
+
+def test_should_recover_station_error_when_battery_enough():
+    """基站报错/基站任务暂停且电量充足时主动恢复, 不等人工解除(2026-12-02)."""
+    from core.endurance import (RESTART_STATUSES,
+                                should_recover_station)
+    assert should_recover_station("work_status_base_station_pause", 80, 20)
+    assert should_recover_station("work_status_error", 80, 20)
+    assert not should_recover_station("work_status_error", 21, 20)
+    assert not should_recover_station("work_status_error", -1, 20)
+    assert not should_recover_station("work_status_charging", 80, 20)
+    # 恢复后要能落入“重新下发清扫”的判定集合
+    assert "work_status_base_station_pause" in RESTART_STATUSES
+
+
+def test_interrupt_return_sends_targeted_stop_events():
+    """回充/回洗/基站任务要停对事件, 否则新清扫下不下去(2026-12-02)."""
+    from core.endurance import interrupt_return
+
+    class Svc:
+        def __init__(self):
+            self.events = []
+
+        def post_event(self, topic, event):
+            self.events.append((topic, event))
+            return True
+
+    svc = Svc()
+    assert interrupt_return(svc, "work_status_back_charge")
+    assert svc.events == [("/event/task_manager", "stop_find_charger")]
+
+    svc = Svc()
+    assert interrupt_return(svc, "work_status_wash_mop")
+    assert svc.events == [("/event/onboard_ui", "stop_wash_mop"),
+                          ("/event/task_manager", "stop_clean"),
+                          ("/event/task_manager", "app_sweeper_stop_clean")]
+
+    svc = Svc()
+    assert interrupt_return(svc, "work_status_base_station_pause")
+    assert ("/event/onboard_ui", "stop_wash_mop") in svc.events
+    assert ("/event/task_manager", "stop_clean") in svc.events
+    assert ("/event/task_manager", "app_sweeper_stop_clean") in svc.events
+
+
+def test_station_fault_events_are_recorded():
+    """基站侧报错事件也要进故障记录(之前 is_fault_event 不收)."""
+    from core.endurance import is_station_fault_event
+    assert is_station_fault_event("station_clean_water_pump_short")
+    assert is_station_fault_event("base_station_sewage_tank_block")
+    assert is_station_fault_event("station_sewage_tank_out")
+    assert not is_station_fault_event("station_clean_water_tank_in")
+    assert not is_station_fault_event("go_back_mop_after_clean")
+
+
 def test_wash_wait_only_for_mop_modes():
     """拖地回站洗拖布不能当成任务完成去重启（用户 2026-11-26）。"""
     from core.endurance import RETURN_DONE_STATUSES, is_wash_wait

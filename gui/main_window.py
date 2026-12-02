@@ -47,6 +47,8 @@ DEFAULT_WIN_H = 669
 
 class MainWindow(CaseFileMixin, QMainWindow):
     log_signal = Signal(str)      # 后台线程/核心模块的日志 → 运行日志页签
+    #: 自动化测试运行状态(跨页测试互斥用: 运行中其它页面执行按钮置灰)
+    runningChanged = Signal(bool)
 
     def __init__(self):
         super().__init__()
@@ -2600,6 +2602,7 @@ class MainWindow(CaseFileMixin, QMainWindow):
         self._reset_case_lamps_to_running(case_files)
         self.worker.start()
         self.page_nav.set_running(True)
+        self.runningChanged.emit(True)
         self._set_locked(True)  # 执行期间锁定编排区
         self.run_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
@@ -2882,6 +2885,7 @@ class MainWindow(CaseFileMixin, QMainWindow):
             self.pause_btn.setText("⏸ 暂停")
             self._set_locked(False)
             self.page_nav.set_running(False)
+            self.runningChanged.emit(False)
             # ★ 跑完刷新报告列表(用户 2026-11-04): 切到「测试报告」就能看到这一轮
             try:
                 self.report_panel.refresh()

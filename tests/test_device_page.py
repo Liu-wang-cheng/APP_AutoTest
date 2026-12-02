@@ -485,7 +485,7 @@ def test_main_window_top_nav(qapp, monkeypatch, tmp_path):
     monkeypatch.setattr(mw, "CASES_DIR", str(tmp_path / "Test_cases"), raising=False)
     w = mw.MainWindow()
     try:
-        assert w.pages.count() == 7
+        assert w.pages.count() == 8
         # 默认打开自动化测试页
         assert w.pages.currentWidget() is w.test_page
         assert hasattr(w, "robot_ip_combo")
@@ -497,12 +497,73 @@ def test_main_window_top_nav(qapp, monkeypatch, tmp_path):
         assert w.pages.currentWidget() is w.loop_page
         w._show_page("reloc")
         assert w.pages.currentWidget() is w.reloc_page
+        w._show_page("recharge")
+        assert w.pages.currentWidget() is w.recharge_page
         w._show_page("fault")
         assert w.pages.currentWidget() is w.fault_page
         w._show_page("ai")
         assert w.pages.currentWidget() is w.ai_page
         w._show_page("test")
         assert w.pages.currentWidget() is w.test_page
+    finally:
+        w.close()
+
+
+def test_recharge_page_layout(qapp):
+    """回充测试页: 30 个用例 + 点位图 + 打开报告按钮(用户 2026-12-01)。"""
+    from gui.recharge_page import RechargePage
+    p = RechargePage()
+    try:
+        assert p.table.rowCount() == 30      # 10 点位 × 左/前/右
+        assert p.table.columnCount() == 9
+        assert p.open_report_btn.text() == "打开报告"
+        assert not hasattr(p, "demo_chk")    # 正式工具不再有演示数据开关
+        assert p.timeout_spin.value() == 180   # 单点位回充时限默认 180s
+        from gui.recharge_page import TIMEOUT_REASON
+        p._set_row(0, False, 180.0, "—", 0, TIMEOUT_REASON)
+        assert p.table.item(0, 4).text() == "回充超时"
+        p.map_view.resize(640, 380)
+        p.map_view.set_status(90, 1.0, "前", True)
+        p.map_view.set_status(0, 1.0, "左", False)
+        assert not p.map_view.grab().isNull()
+        # 点位图右侧: 红外对桩信号图 + 碰撞触发信号图(用户 2026-12-01)
+        assert p.ir_chart.title == "红外对桩信号"
+        assert p.colli_chart.title == "碰撞触发信号"
+        p.update_ir_signal(132, 130)
+        p.update_ir_signal(134, 131)
+        p.update_collision_signal(0, 0)
+        p.update_collision_signal(1, 0)
+        assert not p.ir_chart.grab().isNull()
+        assert not p.colli_chart.grab().isNull()
+        p.clear_signals()
+        assert len(p.ir_chart.samples) == 0
+        assert len(p.colli_chart.samples) == 0
+        from core.driver import REPORT_SUBDIRS
+        assert REPORT_SUBDIRS["recharge"] == "回充测试报告"
+    finally:
+        p.close()
+
+
+def test_test_pages_are_mutually_exclusive(qapp, monkeypatch, tmp_path):
+    """任一测试执行中, 其它页面的执行按钮置灰; 全部结束后恢复(用户 2026-12-01)。"""
+    from gui import main_window as mw
+    monkeypatch.setattr(mw, "CASES_DIR", str(tmp_path / "Test_cases"),
+                        raising=False)
+    w = mw.MainWindow()
+    try:
+        w.endurance_page.runningChanged.emit(True)
+        assert not w.run_btn.isEnabled()
+        assert not w.endurance_page.start_btn.isEnabled()
+        assert not w.loop_page.start_btn.isEnabled()
+        assert not w.reloc_page.start_btn.isEnabled()
+        assert not w.recharge_page.start_btn.isEnabled()
+        assert not w.device_page.fault_batch_btn.isEnabled()
+        w.endurance_page.runningChanged.emit(False)
+        for btn in (w.run_btn, w.endurance_page.start_btn,
+                    w.loop_page.start_btn, w.reloc_page.start_btn,
+                    w.recharge_page.start_btn,
+                    w.device_page.fault_batch_btn):
+            assert btn.isEnabled()
     finally:
         w.close()
 
@@ -1078,6 +1139,11 @@ def test_endurance_page_combos_are_dropdowns(qapp):
 
     page = EndurancePage()
     try:
+        # ★ 默认组合列出但不启用(用户 2026-12-01, 与循环清扫一致)
+        assert page.table.rowCount() == 8
+        assert not any(page._row_checked(r) for r in range(8))
+        assert page._collect_combos() == []
+        page._check_all()          # 先全选, 再验证挡位可下拉
         assert len(page._collect_combos()) == 8
         fan = page.table.cellWidget(0, 3)
         assert not fan.isEditable()
@@ -3525,7 +3591,7 @@ def test_endurance_page_restores_combos_and_thresholds(qapp, tmp_path):
     assert p2.table.rowCount() == 5
     assert p2._row_checked(0)
     assert p2.table.cellWidget(0, 3).currentData() == 2
-    assert p2._row_checked(1)   # 默认仍是勾选状态
+    assert not p2._row_checked(1)   # 默认组合不启用, 恢复后仍未勾选
     assert p2.low_spin.value() == 35
     assert p2.sample_spin.value() == 30
 
