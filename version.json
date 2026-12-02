@@ -1,8 +1,8 @@
 {
-  "version": "2.0.54",
-  "sha256": "90572cc7e541b48c13c3b899422b0bf94cb4b73ef836acdcdfbaa1368a75747b",
-  "download_url": "https://github.com/Liu-wang-cheng/APP_AutoTest/releases/download/v2.0.54/AutoTest_v2.0.54.zip",
+  "version": "2.0.55",
+  "sha256": "bab3cae408682bd7023fd5c7732ecb60bd3b0343e6e316a5eecfa75fd37e66ac",
+  "download_url": "https://github.com/Liu-wang-cheng/APP_AutoTest/releases/download/v2.0.55/AutoTest_v2.0.55.zip",
   "release_date": "2026-12-02",
-  "release_notes": "### 新增\n\n- **Nuitka 加固打包（方案1）**: 保持旧 OTA 的 `AutoTest.exe + _internal\\`\n  目录布局；`AutoTest.exe` 是轻量启动器，真实程序 `_internal\\AutoTest.exe`\n  由 Nuitka 编译，运行时通过 `AUTOTEST_DATA_DIR` 指向程序根，用户数据\n  (config/Test_cases/Test_preconditions/Test_img/reports/log) 仍在外层，\n  更新时不会被覆盖。\n- **重定位测试到点导航**: 第一步改为 `move_target` 导航（取 app_sweeper2\n  进程号、底盘 NORMAL、到点 ≤0.25m 后停止导航），到点后再开始清扫；\n  首点也走完整重定位流程。区域不可达自动换点，地图标记同步更新；\n  定位成功后新增地图一致性校验与「导航点偏移」判定/报告列。\n\n### 修复\n\n- **续航/循环清扫回充触发**: 洗拖布、集尘、烘干、对桩、充电等已在基站的\n  状态不再误发 `find_charger`；等待满电日志只在电量变化时打印。\n- **续航超时**: 单组合、总任务和开测前等满电的超时都会随充电升电自动\n  延长，低电充电几小时不再被固定 8 小时误杀。\n- **续航故障恢复**: 故障状态优先下发 `continue_clean` 继续原清扫任务，\n  失败才重启；修正恢复日志文案、双百分号和单独下发水量时误显示转速。\n- **出水量统计**: `UpdateWaterVolume` 的 `shm` 是固定值(90)，现在按\n  `increment` 累加实际出水量；出水记录逐条回填泵 ADC 上升结果，\n  报告可核对每次出水与泵电流启动。\n- **日志目录**: 应用日志、崩溃日志和测试运行日志统一迁到程序根 `log/`，\n  不再放进测试报告目录；`log` 已加入 OTA 用户数据保护清单。\n- **测试页交互**: 续航/循环清扫运行中组合勾选框置灰；收窄运行日志区，\n  给组合表留出更多显示空间。\n\n### 变更\n\n- 程序图标更换为桌面 `robot-icon.png` 的圆角无外描边版本。",
+  "release_notes": "### 新增\n\n- **回充测试执行器**: 30 个点位（5 角度 × 2 距离 × 左/前/右朝向）完整执行：\n  恢复测试图 → 下桩/空闲 → `move_target` 导航 → `start_find_charger` →\n  等待充电/集尘/烘干/洗拖布成功状态；单点超时默认 180s，超时记「回充超时」。\n  执行中实时显示红外 8 路、前撞 4 路方向/次数，结束后生成 result.json +\n  Excel（汇总 + 点位明细）。\n- **循环清扫状态日志**: 每 60 秒打印轮次、电量、状态、本轮/累计清扫时长、\n  清扫面积、报错次数；界面新增「清扫面积」指标。\n\n### 修复\n\n- **测试期间设备参数/曲线冻结**: 测试重连共享推流时只订阅自己的几条路径，\n  把设备页的主动轮速度等曲线路径挤掉。现在重连会合并保留原有订阅。\n- **断链后右上角仍显示“已连接”**: 测试借用推流期间也会检查流是否存活；\n  断链显示“连接已断开（测试会话中断）”，恢复后自动回到“已连接”。\n- 循环清扫日志状态改为中文，避免直接显示 `work_status_*`。\n\n### 优化\n\n- CI 增加 Nuitka/clcache 编译缓存；去掉 tag 触发的重复打包。\n- 日志补充推流重连失败的具体原因（SDK 初始化/订阅/加载失败）。",
   "min_version": "1.0"
 }
