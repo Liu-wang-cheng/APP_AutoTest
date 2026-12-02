@@ -24,6 +24,7 @@ from openpyxl.worksheet.hyperlink import Hyperlink
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, BASE)
 from core.excel_report import ExcelReport as ER  # noqa: E402
+from core.endurance import _status_label, translate_status_text  # noqa: E402
 
 MODE = {"sweepOnly": "仅扫", "sweepMop": "扫拖", "mopOnly": "单拖",
         "sweepThenMop": "先扫后拖"}
@@ -230,7 +231,8 @@ def add_battery_sheet(wb, d, title_suffix):
             if not name or name == ev:
                 name = "未收录中文名"
             put(ws, r, 4, name)
-            put(ws, r, 5, x.get("status", ""), align="center")
+            put(ws, r, 5, _status_label(x.get("status", "")),
+                align="center")
             border_row(ws, r, 5)
             r += 1
     ER._autofit_columns(ws, letters="ABCDEFGH", max_row=r - 1)
@@ -306,13 +308,46 @@ def add_fan_water_sheet(wb, d, title_suffix):
                                      min(gaps), max(gaps)), 8)
     water_dev = sum(1 for e in events if e.get("name") == "水量偏离")
     r = kv(ws, r, "水量偏离重发次数", water_dev, 8)
-    sets = sorted({(x.get("level"), x.get("kind") or "设置",
-                    x.get("open_ms"), x.get("period_ms"))
-                   for x in d.get("water_sets") or []})
-    if sets:
-        r = kv(ws, r, "水泵参数",
-               "；".join("挡位 %s（%s）：%sms / %sms" % s for s in sets), 8)
+    # 水泵参数只保留当前测试挡位, 且把出水时间/周期与出水量放同一张表
+    # (用户 2026-12-02)
+    water_sets = d.get("water_sets") or []
+    cur_level = d.get("water_level")
+    rows = [x for x in water_sets
+            if cur_level is not None
+            and str(x.get("level")) == str(cur_level)]
+    if not rows and water_sets:
+        rows = water_sets
+    if rows:
+        prefer = [x for x in rows
+                  if (x.get("kind") or "设置") == "设置"] or rows
+        chosen = max(prefer, key=lambda x: x.get("ts", 0))
+        lv = chosen.get("level")
+        outs = [x for x in outflows
+                if lv is not None and str(x.get("level")) == str(lv)]
+        mls = [x.get("water_ml") for x in outs
+               if isinstance(x.get("water_ml"), (int, float))]
+        r = section(ws, r, "水泵参数与出水量（当前挡位）", 8)
+        r = header(ws, r, ["挡位", "出水时间(ms)", "周期(ms)",
+                           "出水次数", "出水量(mL)"])
+        put(ws, r, 1, lv if lv is not None else "—", align="center")
+        put(ws, r, 2, chosen.get("open_ms", "—"), align="center")
+        put(ws, r, 3, chosen.get("period_ms", "—"), align="center")
+        put(ws, r, 4, len(outs), align="center")
+        put(ws, r, 5, round(sum(mls), 2) if mls else "—",
+            align="center", numfmt='0.00' if mls else None)
+        border_row(ws, r, 5)
+        r += 1
     r += 1
+    adc = d.get("pump_adc") or {}
+    if adc.get("baseline") is not None:
+        r = section(ws, r, "水泵 ADC 监测（相对空闲基线）", 8)
+        r = kv(ws, r, "空闲基线", adc.get("baseline"), 8)
+        r = kv(ws, r, "拖地峰值", adc.get("peak"), 8)
+        r = kv(ws, r, "上升值", adc.get("rise"), 8)
+        r = kv(ws, r, "检测到上升的脉冲",
+               "%s/%s" % (adc.get("with_rise"), adc.get("pulses")), 8)
+        r = kv(ws, r, "判定阈值", adc.get("threshold"), 8)
+        r += 1
 
     water_changes = d.get("water_changes") or []
     if water_changes:
@@ -384,6 +419,15 @@ def add_fan_water_sheet(wb, d, title_suffix):
             put(ws, r, 5, lv if lv is not None else "—", align="center")
             border_row(ws, r, 5)
             r += 1
+    # 超声波避障时水泵会主动停止出水, 属正常现象, 不应按异常判读
+    # (用户 2026-12-02)
+    r += 1
+    ws.merge_cells(start_row=r, start_column=1, end_row=r, end_column=8)
+    put(ws, r, 1, "说明：超声波避障触发时水泵会主动停止出水（正常现象）；"
+                  "此时出水间隔会变长、泵电流/ADC 回到静态值，不应判为异常。"
+                  "泵 ADC 可能有静态偏置，判断是否工作要看相对空闲基线的上升，"
+                  "不能只看是否大于 0。",
+        color="808080", size=9, border=False)
     ER._autofit_columns(ws, letters="ABCDEFG", max_row=r - 1)
     return ws
 
@@ -573,7 +617,9 @@ def build_report(run_dirs, out=None):
         for d in failed:
             label = ("低电关机" if d.get("kind") == "shutdown"
                      else cond_label(d))
-            reasons.append("%s：%s" % (label, d.get("end_reason") or "未完成"))
+            reasons.append("%s：%s"
+                           % (label, translate_status_text(
+                               d.get("end_reason") or "未完成")))
         ws.merge_cells(start_row=r, start_column=1, end_row=r, end_column=9)
         put(ws, r, 1, "失败原因: " + "；".join(reasons), bold=True,
             color="9C0006", wrap=True)

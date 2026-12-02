@@ -78,11 +78,32 @@ def available():
     return self_check()
 
 
+def _install_bare_aliases():
+    """rapidocr 内部用裸模块名 import; Nuitka 下要把编译后的子模块注册成裸名.
+
+    rapid_ocr_api 会 `sys.path.append(包目录)` 后 `importlib.import_module(
+    "ch_ppocr_v3_det")`。Nuitka 把它编成 rapidocr_onnxruntime.ch_ppocr_v3_det,
+    裸名找不到 → ModuleNotFoundError(用户 2026-12-02 实测)。
+    """
+    import importlib
+    import sys
+    for name in ("ch_ppocr_v3_det", "ch_ppocr_v3_rec", "ch_ppocr_v3_cls",
+                 "ch_ppocr_v2_cls"):
+        if name in sys.modules:
+            continue
+        try:
+            mod = importlib.import_module("rapidocr_onnxruntime." + name)
+            sys.modules[name] = mod
+        except Exception:
+            pass
+
+
 def _get():
     global _ocr
     with _lock:
         if _ocr is None:
             from rapidocr_onnxruntime import RapidOCR
+            _install_bare_aliases()
             log.info("[OCR] RapidOCR 已加载(文本兜底识别)")
             _ocr = RapidOCR()
         return _ocr

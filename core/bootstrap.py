@@ -69,7 +69,8 @@ _CONFIG_TARGET = "config/config.yaml"
 #:   ⑤ 目录里的其它文件一律不碰。
 _UPDATE_LEFTOVERS = ("_update_download.zip",        # 下好的分发包(已解压或已作废)
                      "_update_download.zip.part",   # 下载中断留下的半截(200MB)
-                     "_update_target.txt")          # 目标程序名标记
+                     "_update_target.txt",          # 目标程序名标记
+                     "_update_ok.txt")              # 上次启动成功标记(本次启动会重写)
 #: 旧程序备份: 目录模式把当前 exe 改名成 `<名>.exe.bak`。名字不固定(用户可能重命名过
 #: exe), 用 glob 找。只在 cleanup_old_backup() 里用。
 _LEFTOVER_GLOB = "*.exe.bak"
@@ -155,6 +156,18 @@ def cleanup_update_leftovers(app_dir=None):
     return cleaned
 
 
+def _is_packaged():
+    """是否是打包后的程序(PyInstaller / Nuitka), 而不是 python.exe 跑源码.
+
+    ★ Nuitka standalone 不保证 sys.frozen=True, 但它跑的是 main.exe 而不是
+      python.exe —— 用解释器名兜住, 避免把开发环境当成打包环境。
+    """
+    if getattr(sys, "frozen", False):
+        return True
+    exe = os.path.basename(sys.executable or "").lower()
+    return not exe.startswith(("python", "pytest"))
+
+
 def bundled_root():
     """随包资源所在目录: 打包后是 `<_internal>`, 开发环境是项目根。"""
     if getattr(sys, "frozen", False):
@@ -180,6 +193,26 @@ def ensure_data_dirs(app_dir=None, data_dir=None):
         _ensure_update_section(os.path.join(dst_root, _CONFIG_TARGET))
     except Exception as e:
         log.warning(f"[初始化] 补 update 段失败(忽略): {e}")
+
+    # ★ config.yaml 的生成必须在"开发环境提前返回"之前(用户 2026-12-02):
+    #   Nuitka standalone 下 bundled_root 与 DATA_DIR 都是 exe 目录, 提前返回会
+    #   跳过生成, 更新检查因缺 config/config.yaml 直接失败。
+    #   但**开发环境**(python.exe 跑源码)仍保持 no-op —— 那里源/目标同目录,
+    #   不能因为缺 config.yaml 就往项目里生成一份(测试也依赖这个语义)。
+    cfg_dst = os.path.join(dst_root, _CONFIG_TARGET)
+    same_root = os.path.normcase(src_root) == os.path.normcase(dst_root)
+    if (not same_root or _is_packaged()) and not os.path.exists(cfg_dst):
+        tpl = os.path.join(dst_root, _CONFIG_TEMPLATE)
+        if not os.path.isfile(tpl):
+            tpl = os.path.join(src_root, _CONFIG_TEMPLATE)
+        if os.path.isfile(tpl):
+            try:
+                os.makedirs(os.path.dirname(cfg_dst), exist_ok=True)
+                shutil.copy2(tpl, cfg_dst)
+                seeded.append(_CONFIG_TARGET)
+                log.info(f"[初始化] 已从模板生成 {_CONFIG_TARGET}(请在界面里填好设备与 APP)")
+            except OSError as e:
+                log.warning(f"[初始化] 生成 {_CONFIG_TARGET} 失败: {e}")
 
     # 开发环境: 源就是目标所在目录, 没什么可铺的
     if os.path.normcase(src_root) == os.path.normcase(dst_root):
@@ -218,21 +251,6 @@ def ensure_data_dirs(app_dir=None, data_dir=None):
                     seeded.append(os.path.join(rel_dir, rel))
                 except OSError as e:
                     log.warning(f"[初始化] 铺默认文件 {rel} 失败(忽略): {e}")
-
-    # 没有用户配置时, 从模板生成一份, 免得程序一上来就读不到配置
-    cfg_dst = os.path.join(dst_root, _CONFIG_TARGET)
-    if not os.path.exists(cfg_dst):
-        tpl = os.path.join(dst_root, _CONFIG_TEMPLATE)
-        if not os.path.isfile(tpl):
-            tpl = os.path.join(src_root, _CONFIG_TEMPLATE)
-        if os.path.isfile(tpl):
-            try:
-                os.makedirs(os.path.dirname(cfg_dst), exist_ok=True)
-                shutil.copy2(tpl, cfg_dst)
-                seeded.append(_CONFIG_TARGET)
-                log.info(f"[初始化] 已从模板生成 {_CONFIG_TARGET}(请在界面里填好设备与 APP)")
-            except OSError as e:
-                log.warning(f"[初始化] 生成 {_CONFIG_TARGET} 失败: {e}")
 
     if seeded:
         log.info(f"[初始化] 首次运行, 已铺出: {', '.join(seeded)}")

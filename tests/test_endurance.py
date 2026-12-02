@@ -504,6 +504,81 @@ def test_station_fault_events_are_recorded():
     assert not is_station_fault_event("go_back_mop_after_clean")
 
 
+def test_status_labels_cover_wash_pause_and_translate_text():
+    """洗拖布暂停等状态要显示中文；只有清扫中才检查/下发挡位(2026-12-02)."""
+    from core.endurance import (_status_label, can_adjust_levels,
+                                translate_status_text)
+    assert _status_label("work_status_wash_mop") == "洗拖布"
+    assert _status_label("work_status_wash_mop_pause") == "洗拖布暂停"
+    assert translate_status_text(
+        "状态：work_status_wash_mop_pause") == "状态：洗拖布暂停"
+    assert can_adjust_levels("work_status_total_clean") is True
+    assert can_adjust_levels("work_status_back_charge") is False
+    assert can_adjust_levels("work_status_wash_mop") is False
+
+
+def test_water_change_dedupes_transition_duplicates():
+    """转场合成记录与设备日志撞车时只留一条(2026-12-02)."""
+    from core.endurance import add_water_change
+    changes = []
+    assert add_water_change(changes, 100, "转场", 0) is True
+    assert add_water_change(changes, 101, "转场", 0) is False
+    assert add_water_change(changes, 120, "清扫中", 3) is True
+    assert changes[-1] == {"ts": 120, "kind": "清扫中", "value": 3}
+
+
+def test_report_pump_params_only_current_level_with_volume():
+    """水泵参数只显示当前挡位, 出水时间与出水量在同一张表(2026-12-02)."""
+    result = {
+        "title": "扫拖 · 吸力4 · 水量3", "ip": "1.2.3.4",
+        "mode": "sweepMop", "fan_level": 4, "water_level": 3,
+        "low_battery": 20, "completed": True,
+        "start_time": "2026-12-02 10:00:00",
+        "end_time": "2026-12-02 11:00:00",
+        "wall_seconds": 3600, "task_seconds": 3600,
+        "water_sets": [
+            {"ts": 1, "level": 0, "open_ms": 0, "period_ms": 0},
+            {"ts": 2, "level": 1, "open_ms": 240, "period_ms": 45240},
+            {"ts": 3, "level": 3, "open_ms": 240, "period_ms": 35240},
+        ],
+        "water_outflows": [
+            {"start_ts": 10, "duration_s": 1.0, "interval_s": None,
+             "water_ml": 0.1, "total_ml": 0.1, "level": 3},
+            {"start_ts": 20, "duration_s": 0.3, "interval_s": 10,
+             "water_ml": 0.2, "total_ml": 0.3, "level": 3},
+        ],
+        "water_changes": [{"ts": 5, "kind": "转场", "value": 0}],
+        "pump_adc": {"baseline": 100, "peak": 160, "rise": 60,
+                     "threshold": 10, "pulses": 2, "with_rise": 1,
+                     "samples": 10},
+        "samples": [], "events": [], "ten_percent": [],
+    }
+    text = render_report(result)
+    section = text.split("水泵参数与出水量（当前挡位）", 1)[1]
+    section = section.split("\n\n", 2)[1]
+    assert "| 3 | 240 | 35240 | 2 | 0.30 |" in section
+    assert "挡位 0" not in section and "挡位 1" not in section
+    assert "水泵 ADC 监测（相对空闲基线）" in text
+    assert "| 空闲基线 | 100 |" in text
+    assert "| 检测到上升的脉冲 | 1/2 |" in text
+
+
+def test_analyze_pump_adc_uses_idle_baseline():
+    """水泵 ADC 有静态偏置时按空闲基线判断, 不能只看 >0(2026-12-02)."""
+    from core.endurance import analyze_pump_adc
+    samples = [(0, 100), (1, 101), (2, 100),
+               (10, 100), (10.5, 160), (11, 160), (20, 100)]
+    r = analyze_pump_adc(samples, [(10.0, 10.6)])
+    assert r["baseline"] == 100
+    assert r["peak"] == 160
+    assert r["rise"] == 60
+    assert r["with_rise"] == 1
+    # 基线和峰值都很低/几乎无变化 -> 不算上升
+    r2 = analyze_pump_adc([(0, 0), (10, 5)], [(10, 10.5)])
+    assert r2["with_rise"] == 0
+    assert analyze_pump_adc([], []) == {}
+
+
 def test_wash_wait_only_for_mop_modes():
     """拖地回站洗拖布不能当成任务完成去重启（用户 2026-11-26）。"""
     from core.endurance import RETURN_DONE_STATUSES, is_wash_wait

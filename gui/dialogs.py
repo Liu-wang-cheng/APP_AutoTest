@@ -1065,6 +1065,14 @@ def apply_update_and_restart(win):
                             "替换脚本不存在，请重启程序后重试（启动时会自动检查更新）。",
                             kind="error")
         return
+    # ★ 用户 2026-12-02 OTA 崩溃(crash.log: apply_update_and_restart → logging →
+    #   gui/main_window.py emit access violation): 退出前先摘掉 GUI 日志桥,
+    #   之后日志只落文件; 否则替换/退出过程中 Qt 的警告会经 crashlog 的 Qt 处理器
+    #   再走 logging → 已销毁的 QObject.emit.
+    try:
+        win._detach_log_handler()
+    except Exception:
+        pass
     # ★ 留痕: 这行之后本进程会 os._exit(0)(静默退出) —— 有这行才说明是**更新重启**,
     #   而不是崩溃(见 core/crashlog.py)。
     log.info("[退出] 应用更新: 已启动替换脚本, 本进程即将退出并自动重启")

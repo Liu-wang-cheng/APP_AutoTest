@@ -992,3 +992,22 @@ def test_download_parallel_retries_failed_chunk(monkeypatch, tmp_path):
     updater._download_parallel("http://s/pkg", str(dest), len(payload), 3,
                                None, 30)
     assert dest.read_bytes() == payload
+
+
+def test_write_startup_marker(tmp_path):
+    """新版本启动后写成功标记; 替换脚本用它判断新版本真的起来了(2026-12-02)."""
+    p = updater.write_startup_marker(str(tmp_path), "9.9.9")
+    assert p and os.path.isfile(p)
+    text = open(p, encoding="utf-8").read()
+    assert "9.9.9" in text
+
+
+def test_update_bat_waits_for_startup_marker(tmp_path):
+    """替换脚本不能只等固定 8 秒 tasklist, 要等 _update_ok.txt 标记(2026-12-02)."""
+    app = tmp_path / "app"
+    app.mkdir()
+    bat = updater.generate_update_bat(str(app), pid=12345,
+                                      exe_name="AutoTest.exe")
+    text = open(bat, encoding="utf-8", errors="replace").read()
+    assert updater.STARTUP_MARKER in text
+    assert ":probe_loop" in text and ":probe_failed" in text

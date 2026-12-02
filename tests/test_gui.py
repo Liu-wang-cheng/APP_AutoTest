@@ -3687,16 +3687,19 @@ def _pump(qapp, pred, timeout=10.0):
     return False
 
 
-def test_download_progress_log_is_throttled(win, monkeypatch):
-    """★ F8: 进度回调每 64KB 一次(208MB ≈ 3300 次), 全写日志会把运行日志冲没"""
-    lines = []
+def test_download_progress_only_updates_nav_message(win, monkeypatch):
+    """★ 用户 2026-12-02: OTA 下载进度只在导航条中间显示, 不写测试页状态栏/运行日志."""
+    lines, nav_msgs = [], []
     monkeypatch.setattr(mw.log, "info", lambda m, *a, **k: lines.append(str(m)))
-    win._dl_logged_key = None
+    monkeypatch.setattr(win, "_set_nav_message",
+                        lambda t: nav_msgs.append(str(t)))
+    before = win.status_label.text()
     total = 100 * 1048576
     for pct in range(1, 101):            # 100 次进度回调
         win._on_download_progress(pct * 1048576, total, "1.0 MB/s")
-    assert len(lines) <= 25, f"进度日志没节流: {len(lines)} 行"
-    assert "100%" in lines[-1], f"收尾没写日志: {lines[-1]}"
+    assert not lines, f"进度不应再写运行日志: {lines[:3]}"
+    assert win.status_label.text() == before, "进度不应再改测试页状态栏"
+    assert nav_msgs and nav_msgs[-1].startswith("正在下载更新 100%"), nav_msgs[-1]
 
 
 def test_save_expanded_groups_keeps_record_when_unreadable(win, tmp_path, monkeypatch):

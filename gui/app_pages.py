@@ -236,7 +236,7 @@ class PageNav(QWidget):
         ch.setSpacing(6)
         # 全局提示(更新下载进度等): 居中在顶栏空闲区
         self.center_msg = QLabel("")
-        self.center_msg.setStyleSheet("color:#2563eb;font-size:11px;")
+        self.center_msg.setStyleSheet("color:#2563eb;font-size:12px;")
         self.center_msg.hide()
         ch.addStretch(1)
         ch.addWidget(self.center_msg)

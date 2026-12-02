@@ -267,10 +267,8 @@ class MainWindow(CaseFileMixin, QMainWindow):
                 self._update_download_thread.isRunning():
             self._set_status("更新包正在下载，请稍候…", self.status_label)
             return
-        self._set_status(f"正在下载更新 v{result.info.version}…", self.status_label)
         self._set_nav_message(f"正在下载更新 v{result.info.version}…")
         self._update_target_version = result.info.version
-        self._dl_logged_key = None          # 进度日志台阶清零(见 _on_download_progress)
         self._update_download_thread = UpdateDownloadThread(
             load_config(), result.info, result.mirror, self,
             ranked=getattr(result, "ranked", None))
@@ -279,31 +277,22 @@ class MainWindow(CaseFileMixin, QMainWindow):
         self._update_download_thread.start()
 
     def _on_download_progress(self, got, total, speed):
-        """下载进度: 界面每次都刷新, **日志只在跨过 5% 台阶时记一行**。
+        """下载进度只在顶部导航条中间显示。
 
-        ★ 进度回调原来每 64KB 一次、每次都经 _set_status 落一行日志 —— 208MB 的包
-          会写 3000+ 行, 把运行日志和"这一轮到底发生了什么"全冲没了(updater.download
-          那边也做了节流, 这里是第二道)。
+        ★ 用户 2026-12-02: 自动化测试页不要再显示 OTA 下载进度, 也不要把进度
+          写进运行日志/状态栏 —— 只保留导航条空闲区那一条提示。
         """
         if total > 0:
-            key, step = got * 100 // total, 5     # 百分比台阶
-            msg, done = f"正在下载更新 {key}%（{speed}）", key >= 100
+            msg = f"正在下载更新 {got * 100 // total}%（{speed}）"
         else:
-            key, step = got // (10 << 20), 1      # 总长未知 -> 按 10MB 台阶
-            msg, done = f"正在下载更新… {speed}", False
-        self._set_nav_message(msg)          # 顶部导航条中间, 各页面都看得到
-        last = getattr(self, "_dl_logged_key", None)
-        if done or last is None or key >= last + step:
-            self._dl_logged_key = key
-            self._set_status(msg, self.status_label)     # 这个会写日志
-        else:
-            self.status_label.setText(msg)               # 只刷新界面
+            msg = f"正在下载更新… {speed}"
+        self._set_nav_message(msg)
 
     def _on_download_done(self, bat_path, err):
         self._set_nav_message("")           # 下载结束, 清掉导航条进度提示
         if err:
             self._update_ready_version = ""
-            self._set_status("更新失败", self.status_label)
+            self._set_nav_message("更新失败")
             self._update_prompt_open = True
             try:
                 self._update_message(

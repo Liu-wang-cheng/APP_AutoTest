@@ -787,6 +787,26 @@ def extract_update(zip_path, dest_dir):
     return exe
 
 
+#: 新版本**主窗口起来后**写下的启动成功标记; 替换脚本靠它判断真的起来了,
+#: 不再只靠固定秒数的 tasklist 轮询(用户 2026-12-02: 新版本启动稍慢/被杀软
+#: 扫描时会被 8 秒探测误判成失败并回滚)。
+STARTUP_MARKER = "_update_ok.txt"
+
+
+def write_startup_marker(app_dir=None, version=""):
+    """写启动成功标记(更新替换脚本用); 失败静默。"""
+    try:
+        from core.driver import DATA_DIR
+        from core.version import __version__
+        path = os.path.join(app_dir or DATA_DIR, STARTUP_MARKER)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("%s\n%s\n" % (version or __version__,
+                                  time.strftime("%Y-%m-%d %H:%M:%S")))
+        return path
+    except Exception:
+        return ""
+
+
 #: 传给替换脚本的「目标程序名」标记文件(见 write_target_marker / generate_update_bat)
 TARGET_MARKER = "_update_target.txt"
 #: 目标名里**绝不能有**的字符: 这个名字会被 cmd 再解析一次(% 会二次展开, 引号/
@@ -818,7 +838,7 @@ def write_target_marker(app_dir, exe_name):
     return path
 
 
-def generate_update_bat(app_dir, pid, exe_name=None, probe_seconds=8):
+def generate_update_bat(app_dir, pid, exe_name=None, probe_seconds=30):
     """生成**目录替换**版自更新脚本, 返回 bat 路径(写在 app_dir 下)。
 
     目录模式(onedir)的更新: 程序文件是 `AutoTest.exe` + `_internal\\`, 用户数据
@@ -846,7 +866,6 @@ def generate_update_bat(app_dir, pid, exe_name=None, probe_seconds=8):
     marker = write_target_marker(app_dir, name) if name else ""
     if not marker:
         log.warning("[更新] 未能写下目标程序名, 替换脚本将按 AutoTest.exe 兜底")
-    probe_pings = max(2, int(probe_seconds) + 1)
     bat = f"""@echo off
 title 正在更新 自动化测试平台
 cd /d "%~dp0"
@@ -947,12 +966,25 @@ if %errorlevel% neq 0 (
 echo [OK] 程序文件已更新
 
 echo 正在启动新版本...
+if exist "_update_ok.txt" del /f /q "_update_ok.txt" 2>nul
 start "" "%EXE_NAME%"
 
-REM ★ 启动后必须确认新进程活着才敢收工
-"%SYS%\\ping.exe" -n {probe_pings} 127.0.0.1 >nul 2>&1
+REM ★ 启动确认: 新版本主窗口起来后会写 _update_ok.txt; 同时保留进程存活判据.
+REM   固定等 8 秒再 tasklist 会在"新版本启动稍慢/被杀软扫描"时误判回滚
+REM   (用户 2026-12-02 的 2.0.51→2.0.52 更新就卡在这里).
+set WAITED=0
+:probe_loop
+if exist "_update_ok.txt" goto :started
 "%SYS%\\tasklist.exe" /FI "IMAGENAME eq %EXE_NAME%" /FO CSV /NH 2>nul | "%SYS%\\find.exe" /i "%EXE_NAME%" >nul
-if not errorlevel 1 goto :started
+if errorlevel 1 goto :probe_wait
+if %WAITED% geq {probe_seconds} goto :started
+:probe_wait
+if %WAITED% geq {probe_seconds} goto :probe_failed
+set /a WAITED+=1
+"%SYS%\\ping.exe" -n 2 127.0.0.1 >nul 2>&1
+goto :probe_loop
+
+:probe_failed
 del /f /q "%EXE_NAME%" 2>nul
 if exist "%EXE_NAME%" goto :started
 if not exist "%EXE_NAME%.bak" (

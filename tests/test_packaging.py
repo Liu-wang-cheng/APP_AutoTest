@@ -727,6 +727,14 @@ def _update_host():
         _update_bat_path = ""
         dialogs = []
 
+        def __init__(self):
+            self.order = []
+            self.detached = 0
+
+        def _detach_log_handler(self):
+            self.detached += 1
+            self.order.append("detach")
+
         def _start_update_download(self, r):
             pass
 
@@ -751,6 +759,7 @@ def test_download_done_flow(monkeypatch, tmp_path):
 
     def fake_popen(*a, **k):
         called["popen"] = (a, k)
+        host.order.append("popen")
 
     monkeypatch.setattr(subprocess, "Popen", fake_popen)
 
@@ -760,6 +769,7 @@ def test_download_done_flow(monkeypatch, tmp_path):
 
     def fake_exit(code):
         called["exit"] = code
+        host.order.append("exit")
         raise _Exit()
 
     monkeypatch.setattr(mw.os, "_exit", fake_exit)
@@ -775,6 +785,9 @@ def test_download_done_flow(monkeypatch, tmp_path):
     assert called["popen"][1].get("creationflags") is not None, \
         "更新窗口必须独立可见(CREATE_NEW_CONSOLE), 藏起来用户会以为没反应"
     assert called["popen"][1]["cwd"] == str(tmp_path), "bat 必须在自己的目录里执行"
+    # ★ 用户 2026-12-02 OTA 崩溃: 必须先摘 GUI 日志桥, 再启动替换脚本/退出
+    assert host.order[:3] == ["detach", "popen", "exit"], host.order
+    assert host.detached == 1
 
     # bat 不存在时: 报错而不是退进程
     host._update_bat_path = str(tmp_path / "不存在.bat")

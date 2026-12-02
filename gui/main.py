@@ -191,6 +191,13 @@ def main():
     win.show()
     win.raise_()
     win.activateWindow()
+    # ★ 更新替换脚本靠这个标记确认"新版本真的起来了"(用户 2026-12-02);
+    #   写失败不影响启动, 脚本还有进程存活兜底。
+    try:
+        from core import updater as _updater
+        _updater.write_startup_marker()
+    except Exception:
+        pass
     rc = app.exec()
     # ★ 留痕: 能走到这里 = **界面主循环正常结束**(正常退出)。排查"闪退"时, 没有这行
     #   又没有"[退出] 收到关窗请求", 就说明进程是被硬结束的(见 core/crashlog.py)。

@@ -743,3 +743,18 @@ def test_main_never_reuploads_when_already_consistent(tmp_path, monkeypatch, cap
     assert rc == 0, out
     assert calls == [], f"已一致的版本仍被重发: {calls}"
     assert "幂等" in out, out
+
+
+def test_releases_keep_assets_keeps_newest_five():
+    """GitHub 只保留最新 5 个版本的软件包, 更早的保留 Release 记录(2026-12-02)."""
+    rels = [{"tag_name": "v2.0.%d" % i,
+             "assets": [{"id": i, "name": "a.zip"}]}
+            for i in range(1, 8)]
+    victims, kept = release.releases_keep_assets(rels, keep=5)
+    assert [r["tag_name"] for r in kept] == [
+        "v2.0.7", "v2.0.6", "v2.0.5", "v2.0.4", "v2.0.3"]
+    assert [r["tag_name"] for r in victims] == ["v2.0.2", "v2.0.1"]
+    # 没有资产的 Release 不占“5 个版本”的名额
+    rels.append({"tag_name": "v2.0.8", "assets": []})
+    _, kept2 = release.releases_keep_assets(rels, keep=5)
+    assert len(kept2) == 5

@@ -36,6 +36,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 from core.version import __version__ as CODE_VERSION          # noqa: E402
+from core.version import parse as _version_parse          # noqa: E402
 from core import timefmt as _tf                           # noqa: E402
 
 API = "https://api.github.com"
@@ -318,6 +319,52 @@ def gh_available():
         return True
     except Exception:
         return False
+
+
+def releases_keep_assets(releases, keep=5):
+    """把 Release 列表分成 (要删资产的旧版本, 保留的最新版本).
+
+    ★ 用户 2026-12-02: GitHub 仓库只保留最新 5 个版本的软件包, 更早的只保留
+      Release 记录/版本变更说明, 不再保留大文件资产。
+    只统计**当前确实带资产**的 Release(失败的/空的 Release 不占名额)。
+    """
+    keep = max(1, int(keep))
+    with_assets = [r for r in (releases or []) if r.get("assets")]
+    with_assets.sort(
+        key=lambda r: _version_parse(
+            str(r.get("tag_name") or "").lstrip("vV")),
+        reverse=True)
+    return with_assets[keep:], with_assets[:keep]
+
+
+def prune_old_release_assets(repo, token, keep=5, log=print):
+    """删除最新 keep 个版本之外 Release 的资产; 保留 Release 记录/说明。"""
+    if not token:
+        return 0
+    try:
+        with _request_json(f"{API}/repos/{repo}/releases?per_page=100",
+                           token) as r:
+            releases = json.load(r)
+    except Exception as e:
+        log(f"[清理] 读取 Release 列表失败(忽略): {e}")
+        return 0
+    victims, _kept = releases_keep_assets(releases, keep)
+    removed = 0
+    for rel in victims:
+        tag = rel.get("tag_name") or "?"
+        for a in rel.get("assets") or []:
+            try:
+                with _request_json(
+                        f"{API}/repos/{repo}/releases/assets/{a['id']}",
+                        token, method="DELETE"):
+                    pass
+                removed += 1
+                log(f"[清理] 删除旧版本 {tag} 的资产: {a.get('name')}")
+            except Exception as e:
+                log(f"[清理] 删除 {tag}/{a.get('name')} 失败(忽略): {e}")
+    if removed:
+        log(f"[清理] 已删除 {removed} 个旧版本资产; 保留最新 {keep} 个版本")
+    return removed
 
 
 def get_token():
@@ -659,6 +706,12 @@ def main(argv=None):
                       "(用户点更新就是 404)。\n        请立刻检查 Release 资产; 必要时"
                       "先回退 version.json 再重新发布。")
                 return 1
+        # ★ 用户 2026-12-02: GitHub 只保留最新 5 个版本的软件包;
+        #   更早的 Release 记录/版本变更说明保留, 只删资产(大文件)。
+        try:
+            prune_old_release_assets(repo, token, keep=5)
+        except Exception as e:
+            print(f"[清理] 旧版本资产清理失败(忽略): {e}")
         print("\n完成。已装旧版的用户会在下次检查更新时收到这个版本。")
     else:
         print("[4/4] [dry-run] 将写 version.json 并 push master + tag")
