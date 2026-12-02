@@ -5,12 +5,11 @@ name: 打包自检
 #
 # ★ 刻意**不碰** GitHub Release / version.json / tag: 不可能发出坏包
 #   (发出去的版本收不回来)。想真发版走 `release.yml`(方案 B)。
-# ★ 为什么不挂在每次 push: 打包要跑 PyInstaller(几分钟), 没必要每次提交都做;
-#   推 tag 或手动点时跑就够了。
+# ★ 为什么**不再**监听 push tag(2026-12-02): release.py 发完版会自己推 tag,
+#   而这个 workflow 也会跑一遍完整 Nuitka 编译(约 55 分钟) —— 每次发版都白跑
+#   第二次。要自检请手动 workflow_dispatch。
 on:
   workflow_dispatch:            # Actions 页面手动点一下
-  push:
-    tags: ['v*']                # 推任何 v 开头的 tag 都先自检一遍
 
 jobs:
   package:
@@ -25,6 +24,14 @@ jobs:
         with:
           python-version: '3.13'
           cache: pip
+
+      - name: Nuitka 编译缓存(clcache)
+        uses: actions/cache@v4
+        with:
+          path: C:\Users\runneradmin\AppData\Local\Nuitka\Nuitka\Cache
+          key: nuitka-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            nuitka-${{ runner.os }}-
 
       - name: 安装依赖
         run: |

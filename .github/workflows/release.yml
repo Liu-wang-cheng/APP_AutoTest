@@ -61,6 +61,14 @@ jobs:
           python-version: '3.13'
           cache: pip
 
+      - name: Nuitka 编译缓存(clcache)
+        uses: actions/cache@v4
+        with:
+          path: C:\Users\runneradmin\AppData\Local\Nuitka\Nuitka\Cache
+          key: nuitka-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            nuitka-${{ runner.os }}-
+
       - name: 安装依赖
         run: |
           python -m pip install --upgrade pip
