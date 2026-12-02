@@ -650,13 +650,33 @@ def all_curve_paths():
     return out
 
 
+#: 回充测试页的红外实时监测: 8 路接收头的 data 都是 8 位 CDB 信号位图。
+#: 其中 /IrRecvBackLeft/Data 在 MISSING_PATHS 里(设备参数表不展示), 但仍要
+#: 订阅推送 —— 后回充时只有这一路能收到对桩信号(用户 2026-12-02)。
+RECHARGE_IR_PATHS = (
+    "/IrRecvLeft/Data",
+    "/IrRecvFrontLeft/Data",
+    "/IrRecvFrontRight/Data",
+    "/IrRecvRight/Data",
+    "/IrRecvBackLeft/Data",
+    "/IrRecvBackRight/Data",
+    "/IrRecvLeftTwo/Data",
+    "/IrRecvRightTwo/Data",
+)
+
+
 def all_monitor_paths():
     """表格页也顺带采集曲线路径 —— 连上就开始积累曲线历史。
 
     曲线页只按当前页高频采集(P0 是 5Hz)；表格页用较慢间隔读全量，
     这样用户中途切到曲线页时，之前的历史不会是一段空白。
     """
-    paths = all_param_paths()
+    # ★ 8 路红外放最前面: 机器人对一次 PropertyUploadAdd 的路径数有上限,
+    #   放末尾时 BackLeft(最后一条)收不到推送(2026-12-02 真机验证)。
+    paths = list(RECHARGE_IR_PATHS)
+    for p in all_param_paths():
+        if p not in paths:
+            paths.append(p)
     for p in all_curve_paths():
         if p not in paths:
             paths.append(p)

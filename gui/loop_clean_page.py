@@ -19,6 +19,8 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QDialog,
                                QTableWidgetItem,
                                QVBoxLayout, QWidget)
 
+from core.apos.status import status_label as _status_label
+from core.apos.test_runtime import pick_shared_io
 from core.driver import BASE_DIR, REPORT_SUBDIRS
 from core.endurance import _acquire_lock, _release_lock
 from core.loop_clean import (parse_area_ids, parse_point, parse_zones,
@@ -71,17 +73,20 @@ class LoopWorker(QThread):
                     peer_paused = bool(self._peer.pause_param_stream())
                 except Exception:
                     peer_paused = False
-            shared = self._stream
-            use_stream = (shared if (shared is not None
-                                     and getattr(shared, "running", False))
-                          else None)
+            if self._peer is not None:
+                try:
+                    use_stream, use_mcu = self._peer.test_io(self._stream)
+                except Exception:
+                    use_stream, use_mcu = pick_shared_io(self._stream)
+            else:
+                use_stream, use_mcu = pick_shared_io(self._stream)
             result, base = run_loop_clean(
                 self._ip, self._combos, clean_battery=self._clean,
                 recharge_battery=self._recharge, max_rounds=self._max,
                 sample_interval=self._interval,
                 log_fn=self.log_line.emit, stop_event=self._stop,
                 on_state=self.state.emit,
-                stream=use_stream)
+                stream=use_stream, mcu=use_mcu)
             rounds = len(result.get("rounds") or [])
             self.finished_run.emit(
                 bool(result.get("completed")),
@@ -230,7 +235,7 @@ class LoopCleanPage(MapCacheMixin, QWidget):
             "QTableWidget::item:selected{background:#ffffff;color:#1e293b;}"
             "QTableWidget::item:focus{outline:none;border:none;}")
         self.table.verticalHeader().setDefaultSectionSize(36)
-        root.addWidget(self.table, 1)
+        root.addWidget(self.table, 3)            # 组合表占主要高度
 
         self.table.itemChanged.connect(lambda *_: self._save_settings())
         run_row = QHBoxLayout()
@@ -279,6 +284,7 @@ class LoopCleanPage(MapCacheMixin, QWidget):
         self.log.setReadOnly(True)
         self.log.setPlaceholderText("运行日志")
         self.log.setMaximumBlockCount(5000)
+        self.log.setMaximumHeight(260)           # 日志区收窄, 给组合表多留空间
         root.addWidget(self.log, 1)
 
     # ── 组合表 ──
@@ -719,6 +725,7 @@ class LoopCleanPage(MapCacheMixin, QWidget):
                 pass
         self.start_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
+        self.table.setEnabled(False)            # 测试中组合不可改
         self.state_label.setText("● 启动中…")
         self.state_label.setStyleSheet("color:#2563eb;font-size:12px;")
         self._append("[启动] %s，%d 个组合，清扫电量 %d%%，回充电量 %d%%，"
@@ -766,14 +773,14 @@ class LoopCleanPage(MapCacheMixin, QWidget):
             "%d%%" % b if isinstance(b, int) and b >= 0 else "—")
         status = str(s.get("status") or "")
         self.metrics["status"].setText(
-            status.replace("work_status_", "") if status else "—")
+            _status_label(status) if status else "—")
         self.metrics["round"].setText(str(s.get("round") or "—"))
         self.metrics["rounds"].setText(str(s.get("rounds") or 0))
         self.metrics["round_time"].setText(
             _fmt_duration(s.get("round_seconds") or 0))
         self.metrics["errors"].setText(str(s.get("errors") or 0))
         if status:
-            self.state_label.setText("● " + status.replace("work_status_", ""))
+            self.state_label.setText("● " + _status_label(status))
             color = "#16a34a" if "clean" in status else "#2563eb"
             if status == "work_status_error":
                 color = "#dc2626"
@@ -788,6 +795,7 @@ class LoopCleanPage(MapCacheMixin, QWidget):
         self._result_dir = base or ""
         self.start_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
+        self.table.setEnabled(True)
         self.state_label.setText("● 完成" if ok else "● 已停止")
         self.state_label.setStyleSheet(
             "color:#16a34a;font-size:12px;" if ok

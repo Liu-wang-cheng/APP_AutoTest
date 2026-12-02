@@ -36,6 +36,10 @@
 | `endurance_report.py` | 离线: 把多个续航 result.json 合并生成 Excel(含每组合电量监测页) |
 | `relocation_report.py` | 离线/自动: 重定位测试结果生成 Excel(汇总/30 点明细) |
 | `loop_report.py` | 离线/自动: 循环清扫结果生成 Excel(汇总/轮次明细/报错明细，样式与其它报告一致) |
+| `report_common.py` | 报告模块公共样式/写入工具(put/header/section/kv/autofit)，续航/循环/重定位共用 |
+| `build_nuitka.py` | 手动: Nuitka 方案1 打包(launcher + `_internal` 布局)，验证 OTA 兼容时用 |
+| `nuitka_launcher.py` | 打包产物入口: 拉起 `_internal\AutoTest.exe` 并设置 `AUTOTEST_DATA_DIR`，随即退出（避免占用外层 exe 影响 OTA 改名） |
+| `smoke_nuitka.py` | 手动: Nuitka 产物静态资源检查 + 15 秒离屏启动冒烟 |
 
 续航结果目录（`reports/endurance_*`、`endurance_suite_*`、`shutdown_*` 及根目录的
 `续航测试_*.xlsx`）只保留最近 **10 次**（`core.endurance.KEEP_RUNS`），每次测试结束自动清理。

@@ -333,13 +333,46 @@ def _fetch_map_apos(ip, timeout, stream=None):
 #: 建会话"会互相踩(实测出现订阅失败/闪退)。这里统一串行, 并缓存最近一次结果,
 #: 多页面同时预取只真正读一次。
 _MAP_IO_LOCK = threading.RLock()
-_LAST_MAP = {"ip": "", "ts": 0.0, "data": None}
+_LAST_MAP = {"ip": "", "ts": 0.0, "data": None, "token": None}
+#: 只在拿不到轻量 token(没有共享流/老固件)时按 TTL 兜底
 LAST_MAP_TTL = 20.0
 
 
-def fetch_map_isolated(ip, peer=None, stream=None, ttl=LAST_MAP_TTL):
-    """串行读取地图(跨页面共用), ttl 内且同一台设备直接复用上次结果。
+def _map_token(st):
+    """轻量地图变化标识: mapID/尺寸 + 源文件大小。
 
+    比整包地图(几百 KB)便宜得多; token 不变就复用缓存, 变了才重新下载。
+    """
+    if st is None or not getattr(st, "running", False):
+        return None
+    try:
+        info = map_info(st) or {}
+    except Exception:
+        info = {}
+    mapid = str(info.get("mapID") or "")
+    try:
+        bkmap = maps_info_path(st, mapid) if mapid else ""
+    except Exception:
+        bkmap = ""
+    source = bkmap or MAP_TAR_PATH
+    try:
+        size = st.file_size(source)
+    except Exception:
+        size = -1
+    try:
+        info_size = st.file_size("/userdata/store/maps/maps_info.json")
+    except Exception:
+        info_size = -1
+    return (mapid, info.get("width"), info.get("height"),
+            info.get("xmin"), info.get("ymin"), str(source), size, info_size)
+
+
+def fetch_map_isolated(ip, peer=None, stream=None, ttl=LAST_MAP_TTL):
+    """串行读取地图(跨页面共用)。
+
+    ★ 地图只在**变化/更新时**重新下载: 先用 mapID/尺寸/文件大小做轻量 token,
+      token 与缓存一致就直接复用(不再按 20 秒 TTL 反复拉整包地图)。
+      没有共享流拿不到 token 时, 才退回 ttl 兜底。
     peer 仅为兼容旧调用保留: 现在不再暂停设备页/停流, 传了也不会用到。
 
     ★ 用户 2026-12-01 闪退复盘: 早先"暂停设备页→停共享流→另开会话读→恢复"
@@ -351,13 +384,19 @@ def fetch_map_isolated(ip, peer=None, stream=None, ttl=LAST_MAP_TTL):
     ip = str(ip or "").strip()
     with _MAP_IO_LOCK:
         last = _LAST_MAP
-        if (last["data"] is not None and last["ip"] == ip
-                and time.time() - last["ts"] <= float(ttl)):
-            return last["data"]
         use = stream if (stream is not None
                          and getattr(stream, "running", False)) else None
+        token = _map_token(use) if use is not None else None
+        if last["data"] is not None and last["ip"] == ip:
+            if token is not None:
+                if last.get("token") == token:
+                    return last["data"]
+            elif time.time() - last["ts"] <= float(ttl):
+                return last["data"]
         data = fetch_map(ip, stream=use)
-        _LAST_MAP.update(ip=ip, ts=time.time(), data=data)
+        token_after = _map_token(use) if use is not None else None
+        _LAST_MAP.update(ip=ip, ts=time.time(), data=data,
+                         token=token_after)
         return data
 
 
@@ -365,7 +404,7 @@ def invalidate_shared_map(ip=None):
     """地图可能变了(重连/测试结束)时清掉跨页面缓存。"""
     with _MAP_IO_LOCK:
         if ip is None or _LAST_MAP["ip"] == str(ip or "").strip():
-            _LAST_MAP.update(ip="", ts=0.0, data=None)
+            _LAST_MAP.update(ip="", ts=0.0, data=None, token=None)
 
 
 def fetch_map(ip, timeout=8.0, attempts=2, stream=None):

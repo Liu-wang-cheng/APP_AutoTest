@@ -50,6 +50,7 @@ BASE_DIR_MODULES = (
     "core.endurance",
     "core.loop_clean",
     "core.paths",
+    "core.relocation",
     "core.runner",
     "core.vision",
     "gui.ai_config_page",
@@ -61,6 +62,18 @@ BASE_DIR_MODULES = (
     "gui.step_card",
     "gui.style",
 )
+
+
+@pytest.fixture(autouse=True)
+def _disable_ap_detect(monkeypatch):
+    """测试默认按「本机没开 AP」运行，避免用户开着 AP 时改变退避时序。"""
+    import core.apos.service as service
+    import core.apos.test_runtime as test_runtime
+    monkeypatch.setattr(test_runtime, "autopack_running", lambda: False,
+                        raising=False)
+    monkeypatch.setattr(service, "autopack_running", lambda: False,
+                        raising=False)
+    yield
 
 
 @pytest.fixture(autouse=True)

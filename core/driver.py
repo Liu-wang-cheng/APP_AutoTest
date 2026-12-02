@@ -25,10 +25,20 @@ def _resolve_dirs():
     **概念上必须分开**: OTA 更新只替换程序文件, 绝不能碰 DATA_DIR 下的用户数据
     (见 USER_DATA_PATHS)。将来若要挪到 %APPDATA%, 只改这一处。
     """
-    if getattr(sys, "frozen", False):
+    exe = os.path.basename(sys.executable or "").lower()
+    packaged = (getattr(sys, "frozen", False)
+                or not exe.startswith(("python", "pytest")))
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    # ★ Nuitka 版由 AutoTest.exe 启动器把程序放在 _internal\, 用户数据仍在
+    #   外层目录; 启动器用 AUTOTEST_DATA_DIR 告诉进程真正的数据根。
+    env_data = os.environ.get("AUTOTEST_DATA_DIR", "").strip()
+    if env_data:
+        app_dir = (os.path.dirname(os.path.abspath(sys.executable))
+                   if packaged else root)
+        return app_dir, os.path.abspath(env_data)
+    if packaged:
         app_dir = os.path.dirname(os.path.abspath(sys.executable))
         return app_dir, app_dir
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     return root, root
 
 
@@ -37,6 +47,17 @@ APP_DIR, DATA_DIR = _resolve_dirs()
 #: 兼容沿用: 现有代码里 BASE_DIR 全部指「用户数据根」—— 保持这个语义, 拆分的
 #: 改动面才最小(所有既有路径解析都不用动)。程序资源该用 APP_DIR。
 BASE_DIR = DATA_DIR
+
+
+def test_log_path(root, kind, name, filename="run.log"):
+    """测试运行日志统一放 <程序根>/log/<kind>/<name>/<filename>。
+
+    用户 2026-12-02: 日志不再塞进测试报告目录, 统一收到程序根 log/ 下。
+    root 由调用方传自己的 BASE_DIR(from-import 的模块级绑定), 便于单测隔离。
+    """
+    d = os.path.join(root, "log", str(kind), str(name))
+    os.makedirs(d, exist_ok=True)
+    return os.path.join(d, filename)
 
 CONFIG_PATH = os.path.join(DATA_DIR, "config", "config.yaml")
 
@@ -50,13 +71,14 @@ USER_DATA_PATHS = (
     "Test_preconditions",
     "Test_img",
     "reports",
+    "log",           # 运行日志(用户 2026-12-02: 从 reports 挪到程序根)
     "apos",          # AutopackDebugger SDK 副本(用户 2026-11-05): 更新时保留
 )
 
 _ENCRYPTED_HEADER = b"%TSD-Header"
 
-#: reports/ 下的分类目录（用户 2026-11-26）：报告按测试项目分开放，
-#: 日志/CI 产物统一进 log/，避免根目录混杂、保留策略互相挤占。
+#: reports/ 下的分类目录（用户 2026-11-26）：报告按测试项目分开放。
+#: 运行日志统一在程序根 log/（用户 2026-12-02），不再进 reports。
 REPORT_SUBDIRS = {
     "automation": "自动化测试报告",
     "endurance": "续航测试报告",

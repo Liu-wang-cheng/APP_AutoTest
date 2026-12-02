@@ -23,6 +23,8 @@
         off 91  风机值
         off 92  中刷值
         off 93  侧刷值
+        off 131 左后红外/Data (u8, CDB 位图；与 APOS BackLeft 逐帧比对)
+        off 132 右后红外/Data (u8, CDB 位图；与 APOS BackRight 逐帧比对)
 
     类型 1008 / 长度 94 —— 底盘位姿/其他传感器
         off 40  偏航角度     (u32, 实测 553571)
@@ -68,6 +70,11 @@ FIELDS = {
     "/Mcu/Ultrasonic4": "超声波通道4",
     "/Mcu/Ultrasonic5": "超声波通道5",
     "/Mcu/Ultrasonic6": "超声波通道6",
+    # 后回充对桩红外: 1009 帧最后 8 字节里 off 131/132 分别对应
+    # APOS 的 BackLeft/BackRight(2026-12-02 下桩回充逐帧比对确认)。
+    # APOS 推送偶尔只推一路, 这里作为兜底; 值本身是 8 位 CDB 信号位图。
+    "/IrRecvBackLeft/Data": "左后红外",
+    "/IrRecvBackRight/Data": "右后红外",
 }
 
 #: 调试流端口（AutopackDebugger 同款）
@@ -80,11 +87,24 @@ CTRL_PORT = 7813
 #: 心跳间隔（秒）：厂商工具持续发，停太久机器人会再次停推
 HEARTBEAT_SECONDS = 3.0
 
+#: 超过这么久没帧就判定调试流掉了并重连；5 秒可减少日志缺口
+RECONNECT_IDLE_SECONDS = 5.0
+
 #: 设备日志行的开头："11-11 7:14:37.944/SW D/..."，用来识别一帧开头是不是残行
 _LOG_LINE_START = re.compile(r"^\d{1,2}-\d{1,2}\s+\d{1,2}:\d{1,2}:\d{1,2}")
 
 #: 厂商控制码 Cmd_ClearStatus（清除当前状态/故障提示）
 CMD_CLEAR_STATUS = 0x0BC9
+
+#: 7809 上只订阅我们解析的 (type, subtype) 前缀。ZMQ PUB/SUB 在发布端
+#: 按前缀过滤，不订阅地图/点云/大调试帧；实测 5 秒流量 100KB -> 6KB (-94%)，
+#: 与 AP 上位机同时连接时能明显减少抢带宽（用户 2026-12-02）。
+SUB_PREFIXES = (
+    b"\xf1\x03\xd1\x07",   # type 1009 / subtype 2001 反馈值
+    b"\xf0\x03\xd1\x07",   # type 1008 / subtype 2001 位姿/传感器
+    b"\x57\x04\xd1\x07",   # type 1111 / subtype 2001 控制量
+    b"\xe9\x03\x00\x00",   # type 1001 / subtype 0   文本日志
+)
 
 
 def control_frame(func=0xF1, start=0, payload=b""):
@@ -158,7 +178,9 @@ class McuStream:
             import zmq
             ctx = zmq.Context.instance()
             sub = ctx.socket(zmq.SUB)
-            sub.setsockopt(zmq.SUBSCRIBE, b"")
+            # 只要解析用的四类帧; 不订阅地图/点云等大帧, 减少与 AP 抢带宽
+            for prefix in SUB_PREFIXES:
+                sub.setsockopt(zmq.SUBSCRIBE, prefix)
             sub.setsockopt(zmq.RCVTIMEO, 500)
             # 日志突发时不能丢帧: SUB 默认 HWM 较小, 消费稍慢就会被丢弃,
             # 故障模拟会"实际播报了却解析不到"(用户 2026-11-17)。
@@ -259,6 +281,19 @@ class McuStream:
         with self._lock:
             return [(t, line) for t, line in self._log_lines if t >= ts]
 
+    def _mark_log_gap(self):
+        """调试流重连时留一条缺口标记, 避免日志看起来连续但实际丢了一段。"""
+        now = time.time()
+        with self._lock:
+            if not self._log_lines:
+                return
+            if self._log_lines[-1][1].startswith("[调试流] 连接中断"):
+                return
+            self._log_lines.append(
+                (now, "[调试流] 连接中断，日志可能有缺口"))
+            self._log_pending = ""
+            self._log_synced = False
+
     # ── 内部 ──
     def _loop(self):
         self._open_ok = self._open_sockets()
@@ -284,6 +319,7 @@ class McuStream:
                 # ★ 重连失败后 _sub 为空: 继续在本线程里尝试重建, 不要退出,
                 #   否则接收线程悄悄结束, 之后 log_since() 永远收不到新日志
                 #   (重定位测试中途失效)。只有 _stop 置位才让外层循环退出。
+                self._mark_log_gap()
                 if self._open_sockets():
                     log.info("[MCU] 调试流已重连")
                 else:
@@ -292,9 +328,12 @@ class McuStream:
             try:
                 frame = sub.recv()
             except Exception:
-                # 超过 10 秒没有新帧：调试流可能被机器人/代理断开，
+                # 超过 5 秒没有新帧：调试流可能被机器人/代理断开，
                 # 或者被其它订阅者挤掉 —— 重建 SUB 并重新发心跳。
-                if self._last_rx and time.time() - self._last_rx > 10:
+                if (self._last_rx
+                        and time.time() - self._last_rx
+                        > RECONNECT_IDLE_SECONDS):
+                    self._mark_log_gap()
                     self._close_sockets()
                     if self._open_sockets():
                         log.info("[MCU] 调试流无数据, 已重连")
@@ -363,6 +402,9 @@ class McuStream:
                 "/Mcu/FanValue": frame[91],
                 "/Mcu/SideBrushValue": frame[93],
                 "/Mcu/MidBrushValue": frame[92],
+                # 对桩红外位图: 与 APOS BackLeft/BackRight 逐帧比对确认
+                "/IrRecvBackLeft/Data": frame[131],
+                "/IrRecvBackRight/Data": frame[132],
             }
         elif typ == 1008 and len(frame) == 94:
             u32 = lambda off: struct.unpack_from("<I", frame, off)[0]

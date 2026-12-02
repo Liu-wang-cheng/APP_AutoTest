@@ -18,66 +18,17 @@ import time
 import types
 
 from openpyxl import Workbook
-from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.worksheet.hyperlink import Hyperlink
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, BASE)
 from core.excel_report import ExcelReport as ER  # noqa: E402
 from core.endurance import _status_label, translate_status_text  # noqa: E402
+from tools.report_common import (border_row, header, kv, put,  # noqa: E402
+                                 section)
 
 MODE = {"sweepOnly": "仅扫", "sweepMop": "扫拖", "mopOnly": "单拖",
         "sweepThenMop": "先扫后拖"}
-
-
-def put(ws, r, c, v, *, bold=False, fill=None, color=None, align="left",
-        size=10, numfmt=None, border=True, merge_to=None, wrap=False):
-    if merge_to:
-        ws.merge_cells(start_row=r, start_column=c, end_row=r,
-                       end_column=merge_to)
-    cell = ws.cell(row=r, column=c, value=v)
-    cell.font = Font(name="Microsoft YaHei", size=size, bold=bold,
-                     color=color or "000000")
-    if fill:
-        cell.fill = PatternFill(start_color=fill, end_color=fill,
-                                fill_type="solid")
-    cell.alignment = Alignment(horizontal=align, vertical="center",
-                               wrap_text=wrap)
-    if numfmt:
-        if numfmt == '0" 分钟"' and isinstance(v, (int, float)):
-            v = int(float(v) + 0.5)
-            cell.value = v
-        cell.number_format = numfmt
-    if border:
-        for cc in range(c, (merge_to or c) + 1):
-            ws.cell(row=r, column=cc).border = ER.BORDER
-    return cell
-
-
-def border_row(ws, r, ncols):
-    for c in range(1, ncols + 1):
-        ws.cell(row=r, column=c).border = ER.BORDER
-
-
-def header(ws, r, labels):
-    for i, h in enumerate(labels, 1):
-        put(ws, r, i, h, bold=True, fill="4472C4", color="FFFFFF",
-            align="center", size=11)
-    border_row(ws, r, len(labels))
-    return r + 1
-
-
-def section(ws, r, text, ncols):
-    put(ws, r, 1, text, bold=True, color="1F4E79", size=12, merge_to=ncols)
-    border_row(ws, r, ncols)
-    return r + 1
-
-
-def kv(ws, r, k, v, ncols, numfmt=None):
-    put(ws, r, 1, k, bold=True)
-    put(ws, r, 2, v, merge_to=ncols, numfmt=numfmt)
-    border_row(ws, r, ncols)
-    return r + 1
 
 
 def cond_label(d):
@@ -241,194 +192,122 @@ def add_battery_sheet(wb, d, title_suffix):
 
 
 def add_fan_water_sheet(wb, d, title_suffix):
-    """风机吸力 / 水量出水详情页（每个组合一页）。"""
+    """吸力/水量挡位汇总 + 变化明细（用户 2026-12-02 精简）。"""
     used = set(wb.sheetnames)
     sheet_part = title_suffix.replace(" · ", "-").replace(" ", "")
     ws = wb.create_sheet(safe_sheet("风机水量-" + sheet_part, used))
-    for c, w in zip("ABCDEFGH", [10, 20, 14, 16, 16, 16, 14, 14]):
+    for c, w in zip("ABCDE", [12, 12, 24, 10, 10]):
         ws.column_dimensions[c].width = w
-    ws.merge_cells("A1:H1")
+    ws.merge_cells("A1:E1")
     put(ws, 1, 1, "风机吸力与出水量", align="center", size=16, border=False)
     ws.cell(row=1, column=1).font = ER.TITLE_FONT
     ws.row_dimensions[1].height = 34
-    ws.merge_cells("A2:H2")
+    ws.merge_cells("A2:E2")
     put(ws, 2, 1, "%s    采样间隔 %s 秒    生成时间: %s"
         % (sheet_part, d.get("sample_interval"),
            time.strftime("%Y-%m-%d %H:%M:%S")),
         color="808080", align="center", size=9, border=False)
-    border_row(ws, 2, 8)
+    border_row(ws, 2, 5)
 
     samples = d.get("samples") or []
     events = d.get("events") or []
-    r = 4
-    r = section(ws, r, "一、风机吸力", 8)
-    r = kv(ws, r, "设置吸力档位", d.get("fan_level"), 8)
-    r = kv(ws, r, "实际工作挡位(FanLevelCurrentWork)",
-           d.get("fan_level_observed", "—"), 8)
-    r = kv(ws, r, "用户挡位观察(FanLevelUserSet)",
-           d.get("fan_user_observed", "—"), 8)
+    outflows = d.get("water_outflows") or []
+
     speeds = [s.get("fan_speed") for s in samples
               if isinstance(s.get("fan_speed"), (int, float))]
-    if speeds:
-        r = kv(ws, r, "风机转速(最后/最低~最高)",
-               "%d / %d~%d" % (int(speeds[-1]), int(min(speeds)),
-                               int(max(speeds))), 8)
+    fan_speed = ("%d（%d~%d）rpm"
+                 % (int(speeds[-1]), int(min(speeds)), int(max(speeds)))
+                 if speeds else "—")
     fan_dev = sum(1 for e in events if e.get("name") == "挡位偏离")
-    r = kv(ws, r, "吸力偏离重发次数", fan_dev, 8)
-    r += 1
-    fan_changes = d.get("fan_changes") or []
-    if fan_changes:
-        r = section(ws, r, "吸力挡位变化记录", 8)
-        r = header(ws, r, ["时间", "类型", "挡位"])
-        for c in fan_changes[-1000:]:
-            put(ws, r, 1, time.strftime(
-                "%H:%M:%S", time.localtime(c["ts"])), align="center")
-            put(ws, r, 2, c.get("kind", ""))
-            put(ws, r, 3, c.get("value"), align="center")
-            border_row(ws, r, 3)
-            r += 1
-        r += 1
-
-    r = section(ws, r, "二、水量与出水", 8)
-    r = kv(ws, r, "设置水量档位", d.get("water_level"), 8)
-    r = kv(ws, r, "实际工作挡位(WaterLevelCurrentWork)",
-           d.get("water_level_observed", "—"), 8)
-    r = kv(ws, r, "总出水量(mL)",
-           float(d.get("water_total_ml") or 0), 8, numfmt='0.00')
-    outflows = d.get("water_outflows") or []
-    r = kv(ws, r, "出水次数（水泵脉冲）", len(outflows), 8)
-    sessions = d.get("water_sessions") or []
-    if sessions:
-        r = kv(ws, r, "连续出水段数", len(sessions), 8)
-    gaps = [x["interval_s"] for x in outflows
-            if isinstance(x.get("interval_s"), (int, float))]
-    if gaps:
-        r = kv(ws, r, "出水间隔(平均/最短~最长 秒)",
-               "%.1f / %.1f~%.1f" % (sum(gaps) / len(gaps),
-                                     min(gaps), max(gaps)), 8)
     water_dev = sum(1 for e in events if e.get("name") == "水量偏离")
-    r = kv(ws, r, "水量偏离重发次数", water_dev, 8)
-    # 水泵参数只保留当前测试挡位, 且把出水时间/周期与出水量放同一张表
-    # (用户 2026-12-02)
-    water_sets = d.get("water_sets") or []
-    cur_level = d.get("water_level")
-    rows = [x for x in water_sets
-            if cur_level is not None
-            and str(x.get("level")) == str(cur_level)]
-    if not rows and water_sets:
-        rows = water_sets
-    if rows:
-        prefer = [x for x in rows
-                  if (x.get("kind") or "设置") == "设置"] or rows
-        chosen = max(prefer, key=lambda x: x.get("ts", 0))
-        lv = chosen.get("level")
-        outs = [x for x in outflows
-                if lv is not None and str(x.get("level")) == str(lv)]
-        mls = [x.get("water_ml") for x in outs
-               if isinstance(x.get("water_ml"), (int, float))]
-        r = section(ws, r, "水泵参数与出水量（当前挡位）", 8)
-        r = header(ws, r, ["挡位", "出水时间(ms)", "周期(ms)",
-                           "出水次数", "出水量(mL)"])
-        put(ws, r, 1, lv if lv is not None else "—", align="center")
-        put(ws, r, 2, chosen.get("open_ms", "—"), align="center")
-        put(ws, r, 3, chosen.get("period_ms", "—"), align="center")
-        put(ws, r, 4, len(outs), align="center")
-        put(ws, r, 5, round(sum(mls), 2) if mls else "—",
-            align="center", numfmt='0.00' if mls else None)
-        border_row(ws, r, 5)
+    gaps = [x["interval_s"] for x in outflows
+            if isinstance(x.get("interval_s"), (int, float))
+            and x.get("interval_valid", True)]
+    water_summary = "总出水 %.2f mL / 出水 %d 次" % (
+        float(d.get("water_total_ml") or 0), len(outflows))
+    if gaps:
+        water_summary += " / 平均有效间隔 %.1fs" % (sum(gaps) / len(gaps))
+
+    r = 4
+    r = section(ws, r, "一、吸力与水量挡位汇总", 5)
+    r = header(ws, r, ["项目", "吸力", "水量"])
+    for key, fv, wv in (
+            ("下发挡位", d.get("fan_level"), d.get("water_level")),
+            ("实际工作挡位", d.get("fan_level_observed", "—"),
+             d.get("water_level_observed", "—")),
+            ("用户挡位观察", d.get("fan_user_observed", "—"), "—"),
+            ("运行摘要", fan_speed, water_summary),
+            ("偏离重发次数", fan_dev, water_dev)):
+        put(ws, r, 1, key, bold=True)
+        put(ws, r, 2, fv, align="center")
+        put(ws, r, 3, wv, align="center")
+        border_row(ws, r, 3)
         r += 1
     r += 1
-    adc = d.get("pump_adc") or {}
-    if adc.get("baseline") is not None:
-        r = section(ws, r, "水泵 ADC 监测（相对空闲基线）", 8)
-        r = kv(ws, r, "空闲基线", adc.get("baseline"), 8)
-        r = kv(ws, r, "拖地峰值", adc.get("peak"), 8)
-        r = kv(ws, r, "上升值", adc.get("rise"), 8)
-        r = kv(ws, r, "检测到上升的脉冲",
-               "%s/%s" % (adc.get("with_rise"), adc.get("pulses")), 8)
-        r = kv(ws, r, "判定阈值", adc.get("threshold"), 8)
-        r += 1
 
-    water_changes = d.get("water_changes") or []
-    if water_changes:
-        r = section(ws, r, "水量挡位变化记录", 8)
-        r = header(ws, r, ["时间", "类型", "挡位"])
-        for c in water_changes:
+    r = section(ws, r, "二、挡位变化明细", 5)
+    r = header(ws, r, ["时间", "项目", "类型", "挡位"])
+    changes = ([("吸力", c) for c in (d.get("fan_changes") or [])]
+               + [("水量", c) for c in (d.get("water_changes") or [])])
+    changes.sort(key=lambda item: item[1].get("ts") or 0)
+    if changes:
+        for name, c in changes:
             put(ws, r, 1, time.strftime(
                 "%H:%M:%S", time.localtime(c["ts"])), align="center")
-            put(ws, r, 2, c.get("kind", ""))
-            put(ws, r, 3, c.get("value"), align="center")
-            border_row(ws, r, 3)
+            put(ws, r, 2, name, align="center")
+            put(ws, r, 3, c.get("kind", ""))
+            put(ws, r, 4, c.get("value"), align="center")
+            border_row(ws, r, 4)
             r += 1
+    else:
+        put(ws, r, 1, "全程未检测到吸力/水量挡位变化", border=False)
         r += 1
+    r += 1
 
-    if outflows:
-        r = section(ws, r, "出水记录（水泵脉冲，间隔=固定周期）", 8)
-        r = header(ws, r, ["序号", "开始时间", "出水时长(秒)",
-                           "距上次出水(秒)", "出水量(mL)", "累计(mL)",
-                           "挡位"])
-        for i, x in enumerate(outflows, 1):
-            put(ws, r, 1, i, align="center")
-            put(ws, r, 2, time.strftime(
-                "%H:%M:%S", time.localtime(x["start_ts"])), align="center")
+    r = section(ws, r, "三、吸力采样明细（最多 200 条）", 5)
+    r = header(ws, r, ["时间", "吸力挡位", "风机值", "转速"])
+    fan_rows = samples[:200]
+    if fan_rows:
+        for s in fan_rows:
+            put(ws, r, 1, time.strftime(
+                "%H:%M:%S", time.localtime(s["ts"])), align="center")
+            put(ws, r, 2, s.get("fan_level", "—"), align="center")
+            put(ws, r, 3, s.get("fan_value", "—"), align="center")
+            put(ws, r, 4, s.get("fan_speed", "—"), align="center")
+            border_row(ws, r, 4)
+            r += 1
+    else:
+        put(ws, r, 1, "无采样数据", border=False)
+        r += 1
+    r += 1
+
+    r = section(ws, r, "四、出水明细（最多 200 条）", 5)
+    r = header(ws, r, ["时间", "水量挡位", "水泵开启时长(秒)",
+                       "间隔(秒)", "水泵电流值(ADC)"])
+    water_rows = outflows[:200]
+    if water_rows:
+        for x in water_rows:
+            put(ws, r, 1, time.strftime(
+                "%H:%M:%S", time.localtime(
+                    x.get("start_local", x["start_ts"]))), align="center")
+            put(ws, r, 2, x.get("level", "—"), align="center")
             dur = x.get("duration_s")
             put(ws, r, 3, round(dur, 1) if isinstance(dur, (int, float))
                 else "—", align="center",
                 numfmt='0.0' if isinstance(dur, (int, float)) else None)
-            gap = x.get("interval_s")
+            gap = x.get("interval_s") if x.get("interval_valid", True) else None
             put(ws, r, 4, round(gap, 1) if isinstance(gap, (int, float))
                 else "—", align="center",
                 numfmt='0.0' if isinstance(gap, (int, float)) else None)
-            ml = x.get("water_ml")
-            put(ws, r, 5, round(ml, 1) if isinstance(ml, (int, float))
-                else "—", align="center",
-                numfmt='0.0' if isinstance(ml, (int, float)) else None)
-            tot = x.get("total_ml")
-            if isinstance(tot, (int, float)):
-                put(ws, r, 6, float(tot), align="center", numfmt='0.00')
-            else:
-                put(ws, r, 6, "—", align="center")
-            lv = x.get("level")
-            put(ws, r, 7, lv if lv is not None else "—", align="center")
-            border_row(ws, r, 7)
-            r += 1
-
-    if sessions:
-        r += 1
-        r = section(ws, r, "出水汇总（每次连续出水段，出水量为设备上报）", 8)
-        r = header(ws, r, ["时间", "持续(秒)", "出水量(mL)",
-                           "累计(mL)", "挡位"])
-        for x in sessions:
-            put(ws, r, 1, time.strftime(
-                "%H:%M:%S", time.localtime(x["ts"])), align="center")
-            el = x.get("elapsed_s")
-            put(ws, r, 2, round(el, 1) if isinstance(el, (int, float))
-                else "—", align="center",
-                numfmt='0.0' if isinstance(el, (int, float)) else None)
-            ml = x.get("water_ml")
-            if isinstance(ml, (int, float)):
-                put(ws, r, 3, float(ml), align="center", numfmt='0.00')
-            else:
-                put(ws, r, 3, "—", align="center")
-            tot = x.get("total_ml")
-            if isinstance(tot, (int, float)):
-                put(ws, r, 4, float(tot), align="center", numfmt='0.00')
-            else:
-                put(ws, r, 4, "—", align="center")
-            lv = x.get("level")
-            put(ws, r, 5, lv if lv is not None else "—", align="center")
+            peak = x.get("adc_peak")
+            put(ws, r, 5, peak if isinstance(peak, (int, float)) else "—",
+                align="center")
             border_row(ws, r, 5)
             r += 1
-    # 超声波避障时水泵会主动停止出水, 属正常现象, 不应按异常判读
-    # (用户 2026-12-02)
-    r += 1
-    ws.merge_cells(start_row=r, start_column=1, end_row=r, end_column=8)
-    put(ws, r, 1, "说明：超声波避障触发时水泵会主动停止出水（正常现象）；"
-                  "此时出水间隔会变长、泵电流/ADC 回到静态值，不应判为异常。"
-                  "泵 ADC 可能有静态偏置，判断是否工作要看相对空闲基线的上升，"
-                  "不能只看是否大于 0。",
-        color="808080", size=9, border=False)
-    ER._autofit_columns(ws, letters="ABCDEFG", max_row=r - 1)
+    else:
+        put(ws, r, 1, "全程未检测到出水", border=False)
+        r += 1
+    ER._autofit_columns(ws, letters="ABCDE", max_row=r - 1)
     return ws
 
 

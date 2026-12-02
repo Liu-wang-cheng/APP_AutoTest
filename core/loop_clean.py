@@ -14,21 +14,24 @@ import re
 import time
 from datetime import datetime
 
-from core.apos.faults import event_name, is_fault_event
-from core.apos.mcu import McuStream
+from core.apos.faults import (event_name, fault_event_from_log_line,
+                              read_remote_fault_events)
 from core.apos.service import ParamService
-from core.apos.stream import UploadStream
-from core.driver import REPORT_SUBDIRS, unique_path
-from core.endurance import (CLEAN_STATUSES, TASK_ACTIVE_STATUSES,
-                            _abs_out_dir, _battery,
-                            _fmt_duration, _keepalive, _pct_text,
-                            _status, _stream_fresh, is_wash_wait,
-                            plan_settings)
+from core.apos.status import (CHARGING_STATUSES, CLEAN_STATUSES,
+                              status_label as _status_label)
+from core.apos.test_runtime import (battery as _battery,
+                                    keepalive as _keepalive,
+                                    open_test_io,
+                                    status as _status,
+                                    stream_fresh as _stream_fresh)
+from core.driver import BASE_DIR, REPORT_SUBDIRS, test_log_path, unique_path
+from core.endurance import (TASK_ACTIVE_STATUSES,
+                            _abs_out_dir, _fmt_duration, _pct_text,
+                            is_wash_wait, plan_settings)
 
 #: 这些状态视为「一轮清扫结束」（用户 2026-11-27）。
 #: ★ work_status_base_station 只是基站任务开始/过渡, 不算回充成功(用户 2026-12-01)。
-ROUND_DONE_STATUSES = frozenset({
-    "work_status_charging", "work_status_full_charging",
+ROUND_DONE_STATUSES = CHARGING_STATUSES | frozenset({
     "work_status_dry_mop", "work_status_idle", "work_status_dormant",
 })
 
@@ -37,8 +40,7 @@ MAX_ERROR_RETRIES = 3
 #: 只有回到基站/停稳后才允许开始下一轮（不能再在回充途中启动清扫）。
 #: 烘干中(dry_mop)机器人已经到站停稳, 也算就绪(用户 2026-11-30);
 #: 洗拖布(wash_mop)是正在进行的任务, 仍不在此列。
-START_READY_STATUSES = frozenset({
-    "work_status_charging", "work_status_full_charging",
+START_READY_STATUSES = CHARGING_STATUSES | frozenset({
     "work_status_idle", "work_status_dormant", "work_status_dry_mop",
 })
 
@@ -232,7 +234,7 @@ def _fault_cn(event):
 def run_loop_clean(ip, combos, clean_battery=30, recharge_battery=20,
                    max_rounds=0, sample_interval=15.0,
                    out_dir=None, log_fn=None, stop_event=None,
-                   on_state=None, stream=None):
+                   on_state=None, stream=None, mcu=None):
     """执行循环清扫，返回结果 dict。
 
     stop_event: threading.Event；GUI 点停止时置位，正常收尾。
@@ -244,7 +246,7 @@ def run_loop_clean(ip, combos, clean_battery=30, recharge_battery=20,
             unique_path(_abs_out_dir(os.path.join(
                 "reports", REPORT_SUBDIRS["loop"], "loop_%s" % stamp))))
     os.makedirs(base, exist_ok=True)
-    run_log = os.path.join(base, "run.log")
+    run_log = test_log_path(BASE_DIR, "loop_clean", os.path.basename(base))
     on_log = log_fn
 
     def _log(msg):
@@ -266,24 +268,11 @@ def run_loop_clean(ip, combos, clean_battery=30, recharge_battery=20,
               "completed": False, "start_time": _now(), "end_reason": ""}
 
     # ★ 共用推送会话(用户 2026-11-27): 设备页传入 stream 时直接用, 不另开会话
-    own_stream = stream is None
-    st = stream if stream is not None else UploadStream()
     paths = ["/BatteryBattery/BatteryLevel", "/BatteryBattery/BatteryVol",
              "/CleanTask/CleanAppStatus", "/MotorFan/Speed"]
-    if own_stream or not getattr(st, "running", False):
-        connected = False
-        for _ in range(3):
-            if st.start(ip, paths):
-                connected = True
-                break
-            time.sleep(1.5)
-        if not connected:
-            raise RuntimeError("APOS 推送流连接失败: %s" % ip)
-    mcu = McuStream()
-    try:
-        mcu.start(ip)
-    except Exception:
-        mcu = None
+    # 复用设备页的 7809 流, 避免 AP 共存时多一条订阅
+    st, mcu, own_stream, own_mcu = open_test_io(
+        ip, stream=stream, mcu=mcu, paths=paths, attempts=3, delay=1.5)
     svc = ParamService(None, stream=st, mcu=mcu)
 
     applied = {"mode": None, "fan": None, "water": None}
@@ -329,8 +318,12 @@ def run_loop_clean(ip, combos, clean_battery=30, recharge_battery=20,
         for ch, ok in oks.items():
             if ok:
                 applied[ch] = plan[ch]
-        _log("[设置] 模式=%s 吸力=%s 水量=%s%s"
-             % (mode, fan, water, "" if all(oks.values()) else "，下发失败"))
+        names = {"mode": "模式", "fan": "吸力", "water": "水量"}
+        desc = " ".join("%s=%s" % (names[ch], plan[ch])
+                        for ch in ("mode", "fan", "water") if ch in plan)
+        failed = [names[ch] for ch, ok in oks.items() if not ok]
+        _log("[设置] 下发 %s%s" % (
+            desc, "，下发失败: " + "、".join(failed) if failed else ""))
         return all(oks.values())
 
     def record_event(kind, detail="", round_no=None):
@@ -345,9 +338,11 @@ def run_loop_clean(ip, combos, clean_battery=30, recharge_battery=20,
                 "status": status, "detail": str(detail)[:200]}
         result["errors"].append(item)
         record_event("报错", "%s（%s），状态 %s"
-                     % (event, item["name"], status), round_no)
+                     % (event, item["name"], _status_label(status)),
+                     round_no)
         _log("[报错] 第 %s 轮 %s（%s）状态=%s"
-             % (round_no or "-", event, item["name"], status))
+             % (round_no or "-", event, item["name"],
+                _status_label(status)))
         return item
 
     def capture_faults(round_no):
@@ -358,11 +353,8 @@ def run_loop_clean(ip, combos, clean_battery=30, recharge_battery=20,
         for _t, line in mcu.log_since(last_mcu_ts):
             if "clean_location_success" in line:
                 location_ok = True
-            m = re.search(
-                r"(?:Recv event_id\s+|tpc:/hardware/error id:"
-                r"|event_id:\s*|event:)([a-z][a-z0-9_]+)", line)
-            if m and is_fault_event(m.group(1)):
-                ev = m.group(1)
+            ev = fault_event_from_log_line(line)
+            if ev:
                 items = result["errors"]
                 if not (items and items[-1]["event"] == ev
                         and now - items[-1]["ts"] < 5):
@@ -396,8 +388,11 @@ def run_loop_clean(ip, combos, clean_battery=30, recharge_battery=20,
         s = _status(st)
         if not should_stop_existing(s):
             return True
-        _log("[启动] 当前还有任务（%s），先停止转空闲再下发清扫" % s)
-        record_event("停止已有任务", "下发清扫前检测到 %s，先停止转空闲" % s)
+        _log("[启动] 当前还有任务（%s），先停止转空闲再下发清扫"
+             % _status_label(s))
+        record_event("停止已有任务",
+                     "下发清扫前检测到 %s，先停止转空闲"
+                     % _status_label(s))
         try:
             svc.stop_clean()
             time.sleep(1)
@@ -412,11 +407,12 @@ def run_loop_clean(ip, combos, clean_battery=30, recharge_battery=20,
                 return False
             s = _status(st)
             if not should_stop_existing(s):
-                _log("[启动] 已回到空闲（%s）" % (s or "未知"))
+                _log("[启动] 已回到空闲（%s）"
+                     % (_status_label(s) or "未知"))
                 return True
             time.sleep(1)
         _log("[启动] 等待转空闲超时（%s），本轮放弃启动"
-             % (_status(st) or "未知"))
+             % (_status_label(_status(st)) or "未知"))
         return False
 
     def start_round(combo):
@@ -493,17 +489,25 @@ def run_loop_clean(ip, combos, clean_battery=30, recharge_battery=20,
     initial_status = _status(st)
     if should_stop_existing(initial_status):
         _log("[启动] 检测到已有任务（%s），先停止再重新开始"
-             % initial_status)
+             % _status_label(initial_status))
         record_event("停止旧任务",
                      "开测前检测到 %s，已停止并按测试组合重新开始"
-                     % initial_status)
+                     % _status_label(initial_status))
         cleanup()
         wait_end = time.time() + 15
         while (time.time() < wait_end and not _stop()
                and should_stop_existing(_status(st))):
             time.sleep(0.5)
         _log("[启动] 旧任务已停止（当前状态 %s）"
-             % (_status(st) or "未知"))
+             % (_status_label(_status(st)) or "未知"))
+
+    # 7809 文本流可能漏掉具体硬件事件; 故障状态下再用 SSH 补读 shm 事件名
+    remote_fault_seen = set()
+    try:
+        remote_fault_seen = set(read_remote_fault_events(ip))
+    except Exception:
+        pass
+    remote_fault_ts = 0.0
 
     try:
         while True:
@@ -518,6 +522,17 @@ def run_loop_clean(ip, combos, clean_battery=30, recharge_battery=20,
             battery = _battery(st)
             status = _status(st)
             cleaning = status in CLEAN_STATUSES
+            if status == "work_status_error" and now - remote_fault_ts > 60:
+                remote_fault_ts = now
+                try:
+                    for ev in read_remote_fault_events(ip):
+                        if ev in remote_fault_seen:
+                            continue
+                        remote_fault_seen.add(ev)
+                        record_error(current["no"] if current else None,
+                                     ev, status, "设备 shm 事件日志")
+                except Exception:
+                    pass
             if status != last_status:
                 kind = None
                 if cleaning and last_status not in CLEAN_STATUSES:
@@ -525,8 +540,7 @@ def run_loop_clean(ip, combos, clean_battery=30, recharge_battery=20,
                 elif status in ("work_status_back_charge",
                                 "work_status_go_charge"):
                     kind = "开始回充"
-                elif status in ("work_status_charging",
-                                "work_status_full_charging"):
+                elif status in CHARGING_STATUSES:
                     kind = "充电"
                 elif status == "work_status_wash_mop":
                     kind = "洗拖布"
@@ -543,7 +557,7 @@ def run_loop_clean(ip, combos, clean_battery=30, recharge_battery=20,
                 elif status in ("work_status_idle", "work_status_dormant"):
                     kind = "待机"
                 if kind:
-                    record_event(kind, status.replace("work_status_", ""),
+                    record_event(kind, _status_label(status),
                                  current["no"] if current else None)
                 last_status = status
             capture_faults(current["no"] if current else None)
@@ -607,7 +621,8 @@ def run_loop_clean(ip, combos, clean_battery=30, recharge_battery=20,
                     time.sleep(1)
                     continue
                 if is_wash_wait(mode, status):
-                    _log("[回洗] 等待机器人自动继续清扫（%s）" % status)
+                    _log("[回洗] 等待机器人自动继续清扫（%s）"
+                         % _status_label(status))
                     current["last_ts"] = now
                     time.sleep(2)
                     continue
@@ -642,14 +657,14 @@ def run_loop_clean(ip, combos, clean_battery=30, recharge_battery=20,
                                  % (current["combo"][0], current["combo"][1],
                                     current["combo"][2],
                                     _fmt_duration(current["seconds"]),
-                                    status, _pct_text(battery)),
+                                    _status_label(status), _pct_text(battery)),
                                  current["no"])
                     _log("[轮次 %d] 完成：%s 吸力%s 水量%s，%s，结束状态 %s，"
                          "电量 %s"
                          % (current["no"], current["combo"][0],
                             current["combo"][1], current["combo"][2],
                             _fmt_duration(current["seconds"]),
-                            status, _pct_text(battery)))
+                            _status_label(status), _pct_text(battery)))
                     current = None
                     error_streak = 0
                     combo_idx += 1
@@ -743,8 +758,8 @@ def run_loop_clean(ip, combos, clean_battery=30, recharge_battery=20,
                 _log("[清理] 清除临时划区失败: %s" % e)
         if own_stream:
             st.stop()          # 共享流不归本函数管, 交给设备页
-        if mcu is not None:
-            mcu.stop()
+        if own_mcu and mcu is not None:
+            mcu.stop()         # 共享 7809 流由设备页管理
 
     record_event("结束", result.get("end_reason") or "")
     result["completed"] = bool(result["rounds"])

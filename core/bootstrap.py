@@ -113,9 +113,15 @@ def _app_root(app_dir=None):
     ★ 开发环境**不返回**项目根 —— 免得脚本/测试"顺手"删掉仓库里的文件
       (与 cleanup_update_leftovers 同样的保守策略)。
     """
+    env_data = os.environ.get("AUTOTEST_DATA_DIR", "").strip()
+    exe = os.path.basename(sys.executable or "").lower()
+    packaged = (getattr(sys, "frozen", False)
+                or not exe.startswith(("python", "pytest")))
     if app_dir:
         root = os.path.abspath(app_dir)
-    elif getattr(sys, "frozen", False):
+    elif env_data:
+        root = os.path.abspath(env_data)
+    elif packaged:
         root = os.path.dirname(os.path.abspath(sys.executable))
     else:
         return ""
@@ -170,7 +176,10 @@ def _is_packaged():
 
 def bundled_root():
     """随包资源所在目录: 打包后是 `<_internal>`, 开发环境是项目根。"""
-    if getattr(sys, "frozen", False):
+    exe = os.path.basename(sys.executable or "").lower()
+    packaged = (getattr(sys, "frozen", False)
+                or not exe.startswith(("python", "pytest")))
+    if packaged:
         return getattr(sys, "_MEIPASS", "") or os.path.dirname(
             os.path.abspath(sys.executable))
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -539,8 +548,8 @@ def prune_run_artifacts(app_dir=None, keep_runs=None, max_total_mb=None,
                     dirs_removed += 1
                     files_removed += n
                     freed += b
-        # 日志/CI 产物：保留最近 50 个文件
-        log_dir = os.path.join(rep_root, REPORT_SUBDIRS["log"])
+        # 日志/CI 产物：保留最近 50 个文件(统一在程序根 log/ 下)
+        log_dir = os.path.join(root, "log")
         if os.path.isdir(log_dir):
             logs = [os.path.join(log_dir, f) for f in os.listdir(log_dir)
                     if os.path.isfile(os.path.join(log_dir, f))]

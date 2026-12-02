@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """续航测试纯函数单测（不连设备）。"""
 import os
+import time
 
 from core.endurance import (DEFAULT_COMBOS, charge_decision,
                             compute_percent_steps, compute_ten_percent,
@@ -160,6 +161,93 @@ def test_default_combos_cover_sweep_and_sweepmop():
     assert DEFAULT_COMBOS[-1] == ("sweepMop", 4, 3)
 
 
+def test_fault_event_from_log_line_formats():
+    """日志里的故障事件要兼容多种打印格式, 同时忽略 error_code 字段。"""
+    from core.apos.faults import fault_event_from_log_line
+    assert fault_event_from_log_line(
+        "Recv event_id error_wheel_lift_error") == "error_wheel_lift_error"
+    assert fault_event_from_log_line(
+        '"event_id": "error_physical_trapped"') == "error_physical_trapped"
+    assert fault_event_from_log_line(
+        "tpc:/hardware/error id:station_detergent_not_enough") == \
+        "station_detergent_not_enough"
+    assert fault_event_from_log_line(
+        "report error_drum_telescopic_motor_stuck now") == \
+        "error_drum_telescopic_motor_stuck"
+    assert fault_event_from_log_line(
+        "play beep error_physical_trapped") == "error_physical_trapped"
+    assert fault_event_from_log_line(
+        "beep: station_clean_water_pump_short") == \
+        "station_clean_water_pump_short"
+    assert fault_event_from_log_line(
+        '{"error_code": 156, "is_error": true}') == ""
+    assert fault_event_from_log_line("normal clean log") == ""
+
+
+def test_read_remote_fault_events_filters_faults(monkeypatch):
+    """SSH shm 事件日志补齐: 只留故障类事件名。"""
+    import io
+    import core.apos.map_data as md
+    from core.apos.faults import read_remote_fault_events
+
+    class _Client:
+        def exec_command(self, cmd, timeout=6):
+            text = (b"error_wheel_lift_error\n"
+                    b"station_detergent_not_enough\n"
+                    b"go_back_mop_after_clean\n")
+            return None, io.BytesIO(text), None
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(md, "_connect", lambda ip, timeout: (_Client(), None))
+    events = read_remote_fault_events("1.2.3.4")
+    assert set(events) == {"error_wheel_lift_error",
+                           "station_detergent_not_enough"}
+
+
+def test_pump_interval_valid_excludes_pauses():
+    """出水间隔只统计正常泵周期; 转场/回充/重定位等停泵段不算。"""
+    from core.endurance import pump_interval_valid
+    assert pump_interval_valid(3.0, 3.0, False) is True
+    assert pump_interval_valid(3.0, 3.0, True) is False      # 中间停过泵
+    assert pump_interval_valid(300.0, 3.0, False) is False   # 明显超周期
+    assert pump_interval_valid(None, 3.0, False) is False
+    assert pump_interval_valid(3.0, None, False) is True
+
+
+def test_apply_water_volume_sums_increment_not_shm():
+    """shm 固定 90 不能当总量; 实际出水量按 increment 累加(2026-12-02)。"""
+    from core.endurance import apply_water_volume
+    r = {}
+    assert apply_water_volume(r, 1.503, 90) == 1.503
+    assert apply_water_volume(r, 1.505, 90) == 3.008
+    assert r["water_total_ml"] == 3.008
+    assert r["water_shm_ml"] == 90
+
+
+def test_charge_credit_only_counts_battery_rise():
+    """超时预算随电量上升延长; 电量不变/下降不计入。"""
+    from core.endurance import charge_credit_step
+    prev, ts, credit = charge_credit_step(None, None, 50, 1000, 0.0)
+    assert (prev, ts, credit) == (50, 1000, 0.0)
+    # 50→51 花了 600 秒: 这 600 秒计入充电豁免
+    prev, ts, credit = charge_credit_step(prev, ts, 51, 1600, credit)
+    assert prev == 51 and ts == 1600 and credit == 600
+    # 电量不变: 不累计
+    prev, ts, credit = charge_credit_step(prev, ts, 51, 2200, credit)
+    assert prev == 51 and ts == 1600 and credit == 600
+    # 清扫掉电: 更新基准时间, 不计豁免
+    prev, ts, credit = charge_credit_step(prev, ts, 50, 2800, credit)
+    assert prev == 50 and ts == 2800 and credit == 600
+    # 再次升电: 从掉电时刻起算
+    prev, ts, credit = charge_credit_step(prev, ts, 51, 3400, credit)
+    assert credit == 1200
+    # 未知电量(-1)不参与
+    prev, ts, credit = charge_credit_step(prev, ts, -1, 4000, credit)
+    assert prev == 51 and ts == 3400 and credit == 1200
+
+
 def test_charge_decision_attempts_three_times_then_fails():
     # 满电且不在清扫 → 可以开测
     assert charge_decision(100, "work_status_full_charging", 0, 0, 0) == "ready"
@@ -168,6 +256,12 @@ def test_charge_decision_attempts_three_times_then_fails():
     assert charge_decision(50, "work_status_back_charge", 0, 0, 0) == "wait"
     # 电量不足且不在充电/回充 → 发回充
     assert charge_decision(50, "work_status_idle", 0, 100, 0) == "attempt"
+    # 已在基站上(洗拖布/集尘/烘干/对桩): 等它继续充电, 不再发 find_charger
+    for base_status in ("work_status_wash_mop", "work_status_collect_dust",
+                        "work_status_dry_mop", "work_status_base_station",
+                        "work_status_wash_mop_pause"):
+        assert charge_decision(50, base_status, 0, 100, 0) == "wait"
+        assert charge_decision(50, base_status, 0, 0, 0) == "wait"
     # 未到下一次尝试时间 → 等
     assert charge_decision(50, "work_status_idle", 1, 50, 100) == "wait"
     # 已尝试 3 次仍不在充电/回充 → 失败
@@ -358,6 +452,49 @@ def test_pct_text_hides_unknown_battery():
     assert _pct_text(20) == "20%"
 
 
+def test_keepalive_ap_mode_uses_longer_backoff(monkeypatch):
+    """AP 共存：重连退避 0/5/15 秒，失败后 60 秒再试。"""
+    from core import endurance as en
+    from core.apos import test_runtime as rt
+    monkeypatch.setattr(rt, "autopack_running", lambda: True)
+    sleeps, logs = [], []
+    monkeypatch.setattr(rt.time, "sleep", lambda s: sleeps.append(s))
+
+    class St:
+        running = False
+
+        def last_event(self):
+            return 0
+
+        def start(self, ip, paths, preserve=False):
+            return False
+
+    state = {}
+    assert en._keepalive(St(), state, logs.append,
+                         "1.2.3.4", ["/A"]) is False
+    assert sleeps == [5.0, 15.0]
+    assert "AP 共存" in logs[-1]
+    assert "60 秒后重试" in logs[-1]
+    assert state["next_try"] > time.time()
+
+
+def test_stream_fresh_ap_mode_tolerates_longer_gap(monkeypatch):
+    from core import endurance as en
+    from core.apos import test_runtime as rt
+    monkeypatch.setattr(rt, "autopack_running", lambda: True)
+
+    class St:
+        def __init__(self, running, last):
+            self.running = running
+            self._last = last
+
+        def last_event(self):
+            return self._last
+
+    now = time.time()
+    assert en._stream_fresh(St(True, now - 25)) is True
+
+
 def test_stream_fresh_only_counts_recent_events():
     """静默会话不能当成可用通道（下发挡位会假成功，2026-11-26）。"""
     import time as _t
@@ -381,7 +518,7 @@ def test_stream_fresh_only_counts_recent_events():
 def test_poke_stream_reads_at_most_every_interval(monkeypatch):
     """保活读按 interval 限频（上位机同款，防止机器人 35 秒后停推）。"""
     import time as _t
-    from core import endurance as en
+    from core.apos import test_runtime as rt
 
     calls = []
 
@@ -391,13 +528,13 @@ def test_poke_stream_reads_at_most_every_interval(monkeypatch):
             return {}
 
     clock = {"now": _t.time()}
-    monkeypatch.setattr(en.time, "time", lambda: clock["now"])
+    monkeypatch.setattr(rt.time, "time", lambda: clock["now"])
     state = {}
-    en._poke_stream(St(), ["/A"], state)
-    en._poke_stream(St(), ["/A"], state)
+    rt.poke_stream(St(), ["/A"], state)
+    rt.poke_stream(St(), ["/A"], state)
     assert len(calls) == 1
     clock["now"] += 25
-    en._poke_stream(St(), ["/A"], state)
+    rt.poke_stream(St(), ["/A"], state)
     assert len(calls) == 2
     assert calls[-1] == (["/A"], 1500)
 
@@ -573,9 +710,12 @@ def test_analyze_pump_adc_uses_idle_baseline():
     assert r["peak"] == 160
     assert r["rise"] == 60
     assert r["with_rise"] == 1
+    # 逐脉冲结果: 每个出水窗口是否有泵 ADC 上升
+    assert r["rises"] == [{"rise": 60, "peak": 160, "ok": True}]
     # 基线和峰值都很低/几乎无变化 -> 不算上升
     r2 = analyze_pump_adc([(0, 0), (10, 5)], [(10, 10.5)])
     assert r2["with_rise"] == 0
+    assert r2["rises"][0]["ok"] is False
     assert analyze_pump_adc([], []) == {}
 
 

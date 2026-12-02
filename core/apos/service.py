@@ -7,7 +7,9 @@ import json
 import threading
 import time
 
+from core.apos.ap_detect import autopack_running
 from core.apos.catalog import STATIC_PATHS
+from core.apos.status import CHARGING_STATUSES
 from core.apos.client import (BASE_STATION_EVENT, BASE_STATION_FILES,
                               BINARY_PATHS, COMPOSITE_PATHS, AposClient)
 from core.logger import get_logger
@@ -102,6 +104,9 @@ class ParamService:
         # ★ 换设备/重连前先停掉旧采集线程和旧推流：librpc_base 连接(prime 读)
         #   与上一台的 libapos 上传流同时存在会互卡，表现为连接慢、SN/固件读空。
         self._ready.clear()
+        if autopack_running():
+            log.info("[连接] 检测到 AP 上位机运行：启用通道共存退避"
+                     "（共享上行，AP 看地图/点云时我们降低重连频率）")
         # 重连/换设备后旧的兜底状态必须清零, 否则新开好的推流会被当成
         # “已退轮询”而被 _read 绕过(用户 2026-11-17 代码审查)
         self._stream_stalls = 0
@@ -376,10 +381,10 @@ class ParamService:
         try:
             self.stream.post_event("/event/task_manager", "kill_all_nodes")
             end = time.time() + 8
-            blocked = ("work_status_back_charge", "work_status_go_charge",
-                       "work_status_charging", "work_status_full_charging",
+            blocked = {"work_status_back_charge", "work_status_go_charge",
                        "work_status_base_station", "work_status_collect_dust",
-                       "work_status_dry_mop", "work_status_wash_mop")
+                       "work_status_dry_mop", "work_status_wash_mop"
+                       } | set(CHARGING_STATUSES)
             while time.time() < end:
                 v = self.stream.values().get("/CleanTask/CleanAppStatus")
                 status = v.get("CleanAppStatus") if isinstance(v, dict) \
@@ -956,14 +961,18 @@ class ParamService:
             return
         if self._stream_paused:
             return                        # 推流已被续航测试借用
+        ap = autopack_running()
+        if ap:
+            # AP 共存时放宽判定, 避免 AP 的地图/点云流量把正常抖动误判为断流
+            stall = max(float(stall), 12.0)
         now = time.time()
         if now < getattr(self, "_watch_at", 0.0):
             return
         if self._stream_fallback:
-            # 轮询兜底中: 每分钟试一次恢复推送, 成功则切回推送优先
+            # 轮询兜底中: 定期试一次恢复推送, 成功则切回推送优先
             if now < self._stream_retry_at:
                 return
-            self._stream_retry_at = now + 30.0
+            self._stream_retry_at = now + (60.0 if ap else 30.0)
             self._wait_read_idle()
             try:
                 ok = bool(stream.start(
@@ -982,7 +991,7 @@ class ParamService:
             # ★ 推送通道已经断了(重启失败退回轮询, 或模拟 wifi_reset 事件把
             #   机器人网络重置): 之后 post_event 会一直报「推流未就绪」。
             #   这里定期重试恢复, 网络回来后发送/曲线自动恢复正常, 不用重连。
-            self._watch_at = now + 15.0
+            self._watch_at = now + (25.0 if ap else 15.0)
             self._wait_read_idle()
             try:
                 if stream.restart():
@@ -999,11 +1008,18 @@ class ParamService:
         if not last or now - last <= stall:
             self._stream_stalls = 0      # 推送正常, 清零连续中断计数
             return
-        self._watch_at = now + 15.0     # 最多 15 秒重启一次，避免反复空转
+        self._watch_at = now + (30.0 if ap else 15.0)
         self._stream_stalls += 1
-        log.info("[上传流] 推送中断 %.0f 秒 (第 %d 次), 重新建立订阅"
-                 % (now - last, self._stream_stalls))
-        if self._stream_stalls >= 2:
+        log.info("[上传流] 推送中断 %.0f 秒 (第 %d 次), 重新建立订阅%s"
+                 % (now - last, self._stream_stalls,
+                    "（AP 共存）" if ap else ""))
+        if self._stream_stalls >= (3 if ap else 2):
+            if ap:
+                # AP 占用时切轮询只会让数值变 0/更慢; 保留最后值, 长退避重试
+                log.info("[上传流] AP 可能占用通道，暂停重连 60 秒")
+                self._watch_at = now + 60.0
+                self._stream_stalls = 0
+                return
             # 刚重启过又中断 → 重启解决不了, 直接切轮询(否则界面一直很慢)
             self._stream_polling_fallback()
             return
@@ -1014,7 +1030,12 @@ class ParamService:
                     return
             except Exception as e:
                 log.debug(f"[上传流] 重启失败: {e}")
-            time.sleep(0.5)
+            time.sleep(0.5 if not ap else 1.5)
+        if ap:
+            log.info("[上传流] 重启失败（AP 共存），保留最后值，60 秒后重试")
+            self._watch_at = now + 60.0
+            self._stream_stalls = 0
+            return
         log.info("[上传流] 重启失败, 退回轮询")
         self._stream_polling_fallback()
 

@@ -1,0 +1,167 @@
+# -*- coding: utf-8 -*-
+"""测试运行期公共接口: 会话获取、保活/重连、状态/电量读取.
+
+原先这些函数散在 core.endurance 里, 被 loop_clean / relocation / GUI 反向导入。
+现在作为公共实现, endurance 保留同名别名兼容旧调用。
+"""
+import time
+
+from core.apos.ap_detect import autopack_running
+from core.apos.mcu import McuStream
+from core.apos.stream import UploadStream
+
+
+def status(st):
+    """当前 CleanAppStatus 字符串."""
+    v = st.values().get("/CleanTask/CleanAppStatus")
+    if isinstance(v, dict):
+        return str(v.get("CleanAppStatus") or "")
+    return str(v or "")
+
+
+def battery(st):
+    """电量; 读不到返回 -1."""
+    try:
+        return int(st.values().get("/BatteryBattery/BatteryLevel"))
+    except (TypeError, ValueError):
+        return -1
+
+
+def battery_vol(st):
+    """电池电压, 统一成 V (设备属性是 mV)."""
+    try:
+        v = float(st.values().get("/BatteryBattery/BatteryVol"))
+    except (TypeError, ValueError):
+        return None
+    return round(v / 1000.0, 2) if v > 100 else round(v, 2)
+
+
+def open_test_io(ip, stream=None, mcu=None, paths=None, attempts=3,
+                 delay=1.5, start_kwargs=None, raise_message=""):
+    """获取测试用 (APOS 流, 7809 流); 返回 (st, mcu, own_stream, own_mcu).
+
+    stream/mcu 由设备页传入时直接复用, 不再另开会话; 未传/未运行时按需启动。
+    """
+    start_kwargs = dict(start_kwargs or {})
+    paths = list(paths or [])
+    own_stream = stream is None
+    st = stream if stream is not None else UploadStream()
+    if own_stream or not getattr(st, "running", False):
+        connected = False
+        for _ in range(max(1, int(attempts))):
+            try:
+                if st.start(ip, paths, **start_kwargs):
+                    connected = True
+                    break
+            except Exception:
+                pass
+            time.sleep(max(0.0, float(delay)))
+        if not connected:
+            raise RuntimeError(raise_message or ("APOS 推送流连接失败: %s" % ip))
+
+    own_mcu = mcu is None
+    if mcu is None:
+        mcu = McuStream()
+    if not getattr(mcu, "running", False):
+        try:
+            mcu.start(ip)
+        except Exception:
+            if own_mcu:
+                mcu = None
+    return st, mcu, own_stream, own_mcu
+
+
+def close_test_io(st, mcu, own_stream, own_mcu):
+    """收尾: 只关自己开的流, 共享流交给设备页."""
+    if own_stream and st is not None:
+        try:
+            st.stop()
+        except Exception:
+            pass
+    if own_mcu and mcu is not None:
+        try:
+            mcu.stop()
+        except Exception:
+            pass
+
+
+def pick_shared_io(stream=None, mcu=None):
+    """取设备页仍在运行的共享通道; 未运行返回 None, 由测试自建。
+
+    返回 (stream, mcu)。续航/循环清扫/重定位的 Worker 原本各自重复这段
+    判活逻辑, 现统一走这里。
+    """
+    use_stream = stream if getattr(stream, "running", False) else None
+    use_mcu = mcu if getattr(mcu, "running", False) else None
+    return use_stream, use_mcu
+
+
+def stream_fresh(st, max_age=None):
+    """推送通道是否新鲜(最近 max_age 秒内收到过推送)."""
+    if max_age is None:
+        max_age = 28.0 if autopack_running() else 20.0
+    if st is None or not getattr(st, "running", False):
+        return False
+    try:
+        last = st.last_event() or 0.0
+    except Exception:
+        return False
+    return bool(last) and (time.time() - last) <= max_age
+
+
+def poke_stream(st, paths, state, interval=None):
+    """在推流句柄上做一次轻量读, 保活订阅(厂商工具同款做法)."""
+    if interval is None:
+        interval = 25.0 if autopack_running() else 20.0
+    now = time.time()
+    if now - state.get("last_poke", 0.0) < interval:
+        return False
+    state["last_poke"] = now
+    if st is None:
+        return False
+    try:
+        st.read(paths, timeout_ms=1500)
+        return True
+    except Exception:
+        return False
+
+
+def keepalive(st, state, log_fn, ip, paths):
+    """推送流看门狗: 断了重新 Init; AP 共存时退避更久."""
+    ap = autopack_running()
+    if state.get("ap_mode") != ap:
+        state["ap_mode"] = ap
+        if ap:
+            log_fn("[推送] 检测到 AP 上位机，启用共存退避（降低重连频率）")
+    now = time.time()
+    poke_stream(st, paths, state)
+    if now < state.get("next_try", 0.0):
+        return False
+    if st.running:
+        last = st.last_event() or 0.0
+        since = state.setdefault("since", now)
+        grace = 120 if ap else 90
+        fresh = 90 if ap else 60
+        if not last or last < since:
+            if now - since < grace:
+                return False
+        elif now - last < fresh:
+            return False
+    state["last_restart"] = now
+    delays = (0.0, 5.0, 15.0) if ap else (0.0, 3.0, 5.0)
+    for delay in delays:
+        if delay:
+            time.sleep(delay)
+        try:
+            if st.start(ip, paths, preserve=True):
+                state["next_try"] = 0.0
+                state["since"] = time.time()
+                log_fn("[推送] 数据流已重新订阅")
+                return True
+        except Exception:
+            pass
+    cooldown = 60 if ap else 30
+    state["next_try"] = time.time() + cooldown
+    log_fn("[推送] 重连未成功，%d 秒后重试%s"
+           % (cooldown, "（AP 共存）" if ap else ""))
+    return False

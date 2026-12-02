@@ -8,7 +8,7 @@
     · 被外部结束(任务管理器/系统内存不足)。
   这三种在现有代码里**无法区分**, 所以这里补三条互补的取证手段(都不引第三方依赖):
 
-    ① faulthandler —— 原生崩溃时把**各线程的 Python 栈**写进 reports/crash.log;
+    ① faulthandler —— 原生崩溃时把**各线程的 Python 栈**写进 log/crash.log;
     ② sys.excepthook / threading.excepthook —— 未捕获异常(含子线程)写进正常日志;
     ③ Qt 消息处理器 —— Qt 自己的 warning/critical/fatal 也进日志
        (fatal 会 abort, 有它至少能定位到哪一句触发的)。
@@ -41,12 +41,11 @@ def install(data_dir=None, qt=True):
     global _crash_file
     if _crash_file is not None and data_dir is None:
         return
-    # ① 原生崩溃栈 → reports/crash.log
+    # ① 原生崩溃栈 → log/crash.log
     try:
-        from core.driver import DATA_DIR, REPORT_SUBDIRS
+        from core.driver import DATA_DIR
         root = data_dir or DATA_DIR
-        path = os.path.join(root, "reports", REPORT_SUBDIRS["log"],
-                            "crash.log")
+        path = os.path.join(root, "log", "crash.log")
         os.makedirs(os.path.dirname(path), exist_ok=True)
         # buffering=1: 行缓冲, 崩的那一刻已经落盘; 必须保住这个句柄(局部变量会被回收)
         _crash_file = open(path, "a", buffering=1, encoding="utf-8", errors="replace")

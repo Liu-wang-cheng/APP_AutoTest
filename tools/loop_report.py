@@ -5,70 +5,13 @@ import re
 import time
 
 from openpyxl import Workbook
-from openpyxl.styles import Alignment, Font, PatternFill
 
 from core.excel_report import ExcelReport as ER
+from tools.report_common import (autofit as _autofit, header as _header,
+                                 kv as _kv, put as _put, section as _section)
 
 MODE = {"sweepOnly": "仅扫", "sweepMop": "扫拖", "mopOnly": "单拖",
         "sweepThenMop": "先扫后拖"}
-
-
-def _put(ws, r, c, v, *, bold=False, fill=None, color=None, align="left",
-         size=10, numfmt=None, merge_to=None, wrap=False, border=True):
-    if merge_to:
-        ws.merge_cells(start_row=r, start_column=c, end_row=r,
-                       end_column=merge_to)
-    cell = ws.cell(row=r, column=c, value=v)
-    cell.font = Font(name="Microsoft YaHei", size=size, bold=bold,
-                     color=color or "000000")
-    if fill:
-        cell.fill = PatternFill(start_color=fill, end_color=fill,
-                                fill_type="solid")
-    cell.alignment = Alignment(horizontal=align, vertical="center",
-                               wrap_text=wrap)
-    if numfmt:
-        cell.number_format = numfmt
-    if border:
-        for cc in range(c, (merge_to or c) + 1):
-            ws.cell(row=r, column=cc).border = ER.BORDER
-    return cell
-
-
-def _header(ws, r, labels):
-    for i, h in enumerate(labels, 1):
-        _put(ws, r, i, h, bold=True, fill="4472C4", color="FFFFFF",
-             align="center", size=11)
-    return r + 1
-
-
-def _section(ws, r, text, ncols):
-    _put(ws, r, 1, text, bold=True, color="1F4E79", size=12,
-         merge_to=ncols)
-    return r + 1
-
-
-def _kv(ws, r, k, v, ncols, numfmt=None):
-    _put(ws, r, 1, k, bold=True)
-    _put(ws, r, 2, v, merge_to=ncols, numfmt=numfmt)
-    return r + 1
-
-
-def _autofit(ws, letters, min_w=10, max_w=48):
-    from openpyxl.utils import get_column_letter
-    for idx, col in enumerate(ws.columns, 1):
-        letter = get_column_letter(idx)
-        if letter not in letters:
-            continue
-        longest = 0
-        for cell in col:
-            v = cell.value
-            if v is None:
-                continue
-            text = str(v)
-            ln = sum(2 if ord(ch) > 127 else 1 for ch in text)
-            longest = max(longest, ln)
-        ws.column_dimensions[letter].width = min(
-            max(min_w, longest + 4), max_w)
 
 
 def _combo_text(combo):
@@ -171,7 +114,7 @@ def build_report(result, out=None):
              align="center", numfmt='0.0')
         _put(ws2, r, 9, n_err, align="center")
         r += 1
-    _autofit(ws2, "ABCDEFGHI")
+    _autofit(ws2, "ABCDEFGHI", min_w=10, max_w=48)
 
     # 事件明细（关键事件 + 报错，报错行红色文字）
     ws3 = wb.create_sheet("事件明细")
@@ -196,7 +139,7 @@ def build_report(result, out=None):
              bold=is_error)
         _put(ws3, r, 5, e.get("detail") or "", color=color)
         r += 1
-    _autofit(ws3, "ABCDE", max_w=80)
+    _autofit(ws3, "ABCDE", min_w=10, max_w=80)
 
     wb.save(out)
     return out

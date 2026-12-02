@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
 """故障模拟目录（首批常用项）。
-
 机器人侧没有“直接设置故障”的属性；厂商 AutopackDebugger 的模拟按钮都是发一个
 APOS 事件：
 
@@ -10,6 +9,7 @@ APOS 事件：
 `UploadStream.post_event()` 负责发送。这里只收录首批常用、可在设备参数里观察到
 变化的故障；验证通过后再按厂商的 100+ 条指令补全。
 """
+import re
 
 #: 小组名（UI 分组用）
 GROUP_HARDWARE = "硬件故障"
@@ -55,6 +55,90 @@ def is_fault_event(event):
     e = str(event or "").strip()
     return (e in _FAULT_EVENTS or e.startswith("error_")
             or "trapped" in e)
+
+
+def is_station_fault(event):
+    """基站侧故障事件名(如 station_clean_water_pump_short)。"""
+    e = str(event or "").lower()
+    if "station" not in e:
+        return False
+    return any(k in e for k in ("error", "fault", "block", "short", "open",
+                                "not_in", "out", "full", "stuck",
+                                "detergent", "no_"))
+
+
+#: 日志里可能出现的非事件字段(不能当故障名)
+_GENERIC_ERROR_TOKENS = frozenset({
+    "error", "error_code", "error_id", "error_msg", "error_time",
+    "error_flag", "error_count", "error_status", "is_error",
+    "has_error", "turidity_error",
+})
+
+_EVENT_FIELD_RE = re.compile(
+    r"(?:Recv event_id\s+|tpc:[^\n]*?id[:=]\s*"
+    r"|[\"']?event_id[\"']?\s*[:=]\s*"
+    r"|[\"']?event[\"']?\s*[:=]\s*)[\"']?([a-z][a-z0-9_]+)")
+
+
+def fault_event_from_log_line(line):
+    """从 7809 文本日志行提取故障事件名; 兼容多种日志格式。
+
+    先按 event_id/event 字段取, 再兜底扫整行的 error_*/已知事件名。
+    只返回故障类事件, 找不到返回 ""。
+    """
+    text = str(line or "")
+    low = text.lower()
+    for tok in _EVENT_FIELD_RE.findall(text):
+        if tok in _GENERIC_ERROR_TOKENS:
+            continue
+        if is_fault_event(tok) or is_station_fault(tok):
+            return tok
+    for tok in re.findall(r"\b(error_[a-z0-9_]+)\b", low):
+        if tok not in _GENERIC_ERROR_TOKENS:
+            return tok
+    # 蜂鸣/语音类日志行常把事件名直接拼在文本里(如 play beep error_xxx)
+    if "beep" in low:
+        for tok in re.findall(r"[a-z][a-z0-9_]{3,}", low):
+            if tok in _GENERIC_ERROR_TOKENS or tok == "beep":
+                continue
+            if is_fault_event(tok) or is_station_fault(tok):
+                return tok
+    for tok in EVENT_NAMES:
+        if (is_fault_event(tok) or is_station_fault(tok)) and tok in low:
+            return tok
+    return ""
+
+
+def read_remote_fault_events(ip, timeout=6):
+    """SSH 读取机器人 shm 事件日志里的故障事件名。
+
+    ★ 7809 文本流并不打印所有硬件事件(实测 /hardware/error 的
+      error_wheel_lift_error 等只在 /tmp/shm/hardware_error 里), 故障状态
+      能拿到但具体事件名缺失。这里用 strings 扫事件日志补齐, 只返回故障类
+      事件名; SSH 不可用时返回 []。
+    """
+    from core.apos.map_data import _connect
+    client, _err = _connect(ip, timeout)
+    if client is None:
+        return []
+    try:
+        cmd = ("strings /tmp/shm/hardware_error /tmp/shm/event_* "
+               "2>/dev/null | grep -aoE '[a-z][a-z0-9_]{3,}' | sort -u")
+        _in, out, _err = client.exec_command(cmd, timeout=timeout)
+        text = out.read().decode("utf-8", "replace")
+    except Exception:
+        return []
+    finally:
+        try:
+            client.close()
+        except Exception:
+            pass
+    events = []
+    for tok in text.split():
+        if (is_fault_event(tok) or is_station_fault(tok)) \
+                and tok not in events:
+            events.append(tok)
+    return events
 
 
 def fault_event_list(expected=None):

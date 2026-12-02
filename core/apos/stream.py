@@ -367,6 +367,39 @@ class UploadStream:
                 break
         return bytes(out)
 
+    def file_size(self, path, timeout_ms=3000):
+        """只读 1 字节, 从应答里取 FileTotalLen(文件大小); 失败返回 -1。
+
+        地图缓存用: 文件大小没变就不重复下载整包地图。
+        """
+        if not self.running or not path:
+            return -1
+        self._last_io = time.time()
+        with self._life:
+            if not self.running:
+                return -1
+            client, bp = self._api
+            try:
+                with self._api_lock:
+                    req = bp.Init()
+                    sub = bp.Init()
+                    bp.SetString(sub, b"FilePath", str(path).encode("utf-8"))
+                    bp.SetInt32(sub, b"offset", 0)
+                    bp.SetInt32(sub, b"len", 1)
+                    bp.SetObject(req, b"/System/FileByOffset", sub)
+                    resp = bp.Init()
+                client.AposSdkRead(self._handle, req, resp, int(timeout_ms))
+                with self._api_lock:
+                    raw = bp.ToString(resp)
+            except Exception as e:
+                log.debug(f"[上传流] 读文件大小失败 {path}: {e}")
+                return -1
+        if not raw:
+            return -1
+        text = raw.decode("utf-8", "replace")
+        mt = re.search(r'"FileTotalLen"\s*:\s*(\d+)', text)
+        return int(mt.group(1)) if mt else -1
+
     def send_event(self, event_id):
         """在推流句柄上发 APOS 事件（基站版本刷新等）。返回 SDK 返回值。
 

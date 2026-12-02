@@ -507,3 +507,32 @@ def test_relocation_page_swap_moves_marker(qapp):
     exp = page.map_view._mm_to_scene(300, 220)
     assert abs(pos.x() - exp.x()) < 1e-6
     assert abs(pos.y() - exp.y()) < 1e-6
+
+
+def test_sweeper_pid_prefers_pidof(monkeypatch):
+    from core import relocation as reloc
+    calls = []
+
+    def fake_ssh(ip, cmd, timeout=20):
+        calls.append(cmd)
+        return "1314\n" if cmd == "pidof app_sweeper2" else ""
+
+    monkeypatch.setattr(reloc, "_ssh_run", fake_ssh)
+    assert reloc._sweeper_pid("1.2.3.4") == 1314
+    assert calls == ["pidof app_sweeper2"]
+
+
+def test_sweeper_pid_falls_back_to_pgrep(monkeypatch):
+    from core import relocation as reloc
+
+    def fake_ssh(ip, cmd, timeout=20):
+        return "2048\n" if cmd.startswith("pgrep") else ""
+
+    monkeypatch.setattr(reloc, "_ssh_run", fake_ssh)
+    assert reloc._sweeper_pid("1.2.3.4") == 2048
+
+
+def test_sweeper_pid_returns_none_when_missing(monkeypatch):
+    from core import relocation as reloc
+    monkeypatch.setattr(reloc, "_ssh_run", lambda *a, **k: "")
+    assert reloc._sweeper_pid("1.2.3.4") is None

@@ -39,7 +39,7 @@ permissions:
 jobs:
   release:
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       # ★ node24 版 action(2026-10-16 升级, 消掉 Node.js 20 弃用警告); ssh-key 输入仍支持
       - uses: actions/checkout@v7
@@ -65,6 +65,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
+          pip install nuitka pyinstaller
 
       - name: 配 git 身份(见坑 ③)
         run: |
@@ -124,10 +125,15 @@ jobs:
           Write-Host "将发布: $v"
           "VERSION=$v" >> $env:GITHUB_OUTPUT
 
-      # ★ name 值里不能有「冒号+空格」(会被 YAML 当成映射) —— 带冒号时一律加引号
-      - name: "测试 + 打包(build.bat: pytest → PyInstaller → 产物校验 → 打 zip)"
-        shell: cmd
-        run: build.bat
+      # ★ 发版包从 v2.0.54 起用 Nuitka(启动器 + _internal 布局), 不再跑 build.bat。
+      - name: 跑测试
+        run: python -m pytest -q --timeout=180
+
+      - name: "Nuitka 打包(启动器 + _internal → zip)"
+        run: python tools/build_nuitka.py --pack
+
+      - name: 打包冒烟(静态资源 + 离屏启动)
+        run: python tools/smoke_nuitka.py
 
       - name: "演练: 只打包(不发布)"
         if: github.event.inputs.dry_run == 'true'

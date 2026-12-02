@@ -19,8 +19,9 @@ from openpyxl.worksheet.hyperlink import Hyperlink  # noqa: E402
 
 from core.excel_report import ExcelReport as ER  # noqa: E402
 from core.relocation import reloc_stats  # noqa: E402
-from tools.endurance_report import (border_row, header, kv, put,  # noqa: E402
-                                    section)
+from tools.report_common import (autofit as _autofit,  # noqa: E402
+                                 border_row, header, kv, put, section,
+                                 text_units as _text_units)
 
 RESULT_FILL = {"成功": "C6EFCE", "失败": "FFC7CE", "跳过": "FFEB9C",
                "区域不可达": "DDEBF7"}
@@ -34,7 +35,7 @@ ROOM_COLORS = [
 ]
 SEG_SKIP = (0, 15, 255)            # 分割图里的非房间值
 FORBID_COLOR = (220, 38, 38)
-DETAIL_COLS = 9
+DETAIL_COLS = 10
 SUMMARY_COLS = 10
 
 
@@ -235,33 +236,6 @@ def _dur(v):
     return ("%.1f 秒" % float(v)) if v is not None else "—"
 
 
-def _text_units(text):
-    """按中文字符占 2 个宽度单位估算显示宽度。"""
-    return sum(2 if ord(ch) > 127 else 1 for ch in str(text))
-
-
-def _autofit(ws, letters, min_w=6, max_w=50):
-    """按单元格内容自适应列宽(合并单元格不参与计算, 避免整行合并把 A 撑大)。"""
-    from openpyxl.utils import get_column_letter
-    merged = set()
-    for rng in ws.merged_cells.ranges:
-        for row in ws[rng.coord]:
-            for c in row:
-                merged.add(c.coordinate)
-    for idx, col in enumerate(
-            ws.iter_cols(min_col=1, max_col=ws.max_column), 1):
-        letter = get_column_letter(idx)
-        if letter not in letters:
-            continue
-        longest = 0
-        for cell in col:
-            if cell.value is None or cell.coordinate in merged:
-                continue
-            longest = max(longest, _text_units(cell.value))
-        ws.column_dimensions[letter].width = min(
-            max(min_w, longest + 4), max_w)
-
-
 def _summary_line(result):
     return ("全部点位: %s   通过: %s   失败: %s   跳过: %s   通过率: %s"
             % (result.get("points_total", result.get("count", 0)),
@@ -349,12 +323,12 @@ def build_report(result, path=None):
 
     # ── 点位明细 ──
     ws2 = wb.create_sheet("点位明细")
-    for col, width in zip("ABCDEFGHI", (6, 18, 14, 12, 14, 10, 10, 12, 30)):
+    for col, width in zip("ABCDEFGHIJ", (6, 18, 14, 12, 14, 10, 10, 12, 12, 30)):
         ws2.column_dimensions[col].width = width
     r = 1
     r = header(ws2, r, ["序号", "目标坐标(mm)", "定位开始", "定位耗时",
                         "定位方式", "定位结果", "匹配率", "定位移动距离",
-                        "失败原因"])
+                        "导航点偏移", "失败原因"])
     ws2.row_dimensions[1].height = 22
     for p in result.get("points") or []:
         put(ws2, r, 1, p.get("index"), align="center")
@@ -371,18 +345,21 @@ def build_report(result, path=None):
         dev = ("%.2f m" % p["deviation"]
                if p.get("deviation") is not None else "—")
         put(ws2, r, 8, dev, align="center")
-        put(ws2, r, 9, p.get("reason", ""), wrap=True)
+        nav_off = ("%.2f m" % p["nav_offset"]
+                   if p.get("nav_offset") is not None else "—")
+        put(ws2, r, 9, nav_off, align="center")
+        put(ws2, r, 10, p.get("reason", ""), wrap=True)
         border_row(ws2, r, DETAIL_COLS)
         r += 1
     put(ws2, r, 1, "通过: %s   失败: %s   跳过: %s   通过率: %s"
         % (result.get("passed", 0), result.get("failed", 0),
            result.get("skipped", 0), _pct(result.get("pass_rate"))),
         bold=True, size=10, merge_to=DETAIL_COLS)
-    _autofit(ws2, "ABCDEFGHI", max_w=60)
+    _autofit(ws2, "ABCDEFGHIJ", max_w=60)
     # 失败原因换行时把行高撑开, 避免文字被截断
-    w_reason = ws2.column_dimensions["I"].width or 30
+    w_reason = ws2.column_dimensions["J"].width or 30
     for row_idx in range(2, 2 + len(result.get("points") or [])):
-        units = _text_units(ws2.cell(row=row_idx, column=9).value or "")
+        units = _text_units(ws2.cell(row=row_idx, column=10).value or "")
         lines = max(1, -(-units // max(1, int(w_reason) - 2)))
         if lines > 1:
             ws2.row_dimensions[row_idx].height = 15.0 * lines

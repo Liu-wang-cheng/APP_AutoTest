@@ -19,6 +19,8 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QDialog,
                                QTableWidget, QTableWidgetItem,
                                QVBoxLayout, QWidget)
 
+from core.apos.status import status_label as _status_label
+from core.apos.test_runtime import pick_shared_io
 from core.endurance import (DEFAULT_COMBOS, _acquire_lock, _release_lock,
                             run_endurance_suite)
 from core.driver import BASE_DIR, REPORT_SUBDIRS
@@ -70,16 +72,19 @@ class EnduranceWorker(QThread):
                     peer_paused = bool(self._peer.pause_param_stream())
                 except Exception:
                     peer_paused = False
-            shared = self._stream
-            use_stream = (shared if (shared is not None
-                                     and getattr(shared, "running", False))
-                          else None)
+            if self._peer is not None:
+                try:
+                    use_stream, use_mcu = self._peer.test_io(self._stream)
+                except Exception:
+                    use_stream, use_mcu = pick_shared_io(self._stream)
+            else:
+                use_stream, use_mcu = pick_shared_io(self._stream)
             entries, base, report = run_endurance_suite(
                 self._ip, combos=self._combos, log_fn=self.log_line.emit,
                 stop_event=self._stop, on_state=self.state.emit,
                 low_battery=self._low,
                 sample_interval=self._interval,
-                stream=use_stream)
+                stream=use_stream, mcu=use_mcu)
             ok = bool(entries) and all(e.get("completed") for e in entries)
             done = sum(1 for e in entries if e.get("completed"))
             msg = "完成 %d/%d 个组合" % (done, len(entries))
@@ -252,9 +257,9 @@ class EndurancePage(MapCacheMixin, QWidget):
             "QTableWidget::item:selected{background:#ffffff;"
             "color:#1e293b;}"
             "QTableWidget::item:focus{outline:none;border:none;}")
-        self.table.setMinimumHeight(150)
-        self.table.setMaximumHeight(230)
-        root.addWidget(self.table)
+        self.table.setMinimumHeight(180)
+        self.table.setMaximumHeight(360)
+        root.addWidget(self.table, 2)
 
         self.table.itemChanged.connect(lambda *_: self._save_settings())
         btns = QHBoxLayout()
@@ -289,7 +294,7 @@ class EndurancePage(MapCacheMixin, QWidget):
         for i, (key, label) in enumerate((
                 ("battery", "电量"), ("clean", "已清扫"),
                 ("fan", "吸力"), ("water", "水量"),
-                ("out", "出水"), ("faults", "故障"),
+                ("out", "出水次数"), ("faults", "故障"),
                 ("restarts", "重启"))):
             cap = QLabel(label)
             cap.setStyleSheet("color:#94a3b8;font-size:11px;")
@@ -305,6 +310,7 @@ class EndurancePage(MapCacheMixin, QWidget):
         self.log.setReadOnly(True)
         self.log.setPlaceholderText("运行日志")
         self.log.setMaximumBlockCount(5000)
+        self.log.setMaximumHeight(240)          # 日志区收窄, 给组合表多留空间
         root.addWidget(self.log, 1)
 
     # ── 组合表 ──
@@ -727,6 +733,7 @@ class EndurancePage(MapCacheMixin, QWidget):
         self._report = ""
         self.start_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
+        self.table.setEnabled(False)            # 测试中组合不可改
         self.state_label.setText("● 启动中…")
         self.state_label.setStyleSheet("color:#2563eb;")
         self._append("[启动] %s，%d 个组合" % (ip, len(combos)))
@@ -784,7 +791,7 @@ class EndurancePage(MapCacheMixin, QWidget):
         self.metrics["restarts"].setText(str(s.get("restarts", 0)))
         status = str(s.get("status") or "")
         if status:
-            self.state_label.setText("● " + status.replace("work_status_", ""))
+            self.state_label.setText("● " + _status_label(status))
             color = "#16a34a" if "clean" in status else "#2563eb"
             if status == "work_status_error":
                 color = "#dc2626"
@@ -794,6 +801,7 @@ class EndurancePage(MapCacheMixin, QWidget):
         self._report = self._abs(report)
         self.start_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
+        self.table.setEnabled(True)
         self.open_report_btn.setToolTip(self._report_dir())
         self.state_label.setText("● 完成" if ok else "● 未完成")
         self.state_label.setStyleSheet(

@@ -34,6 +34,7 @@ from core.apos.client import AposClient, AposError
 from core.apos.mcu import McuStream
 from core.apos.service import ParamService
 from core.apos.stream import UploadStream
+from core.apos.test_runtime import pick_shared_io
 from core.logger import get_logger
 from gui.ai_review import AiReviewWorker
 from gui.curve_view import CurveView
@@ -5899,6 +5900,23 @@ class DevicePage(QWidget):
         """
         svc = self._service
         return svc.stream if svc is not None else None
+
+    def shared_mcu(self):
+        """全局唯一的 7809 调试流（日志/挡位/红外兜底）。
+
+        测试直接复用这一条，避免再开第二条订阅；AP 共存时少一份流量。
+        """
+        svc = self._service
+        return getattr(svc, "mcu", None) if svc is not None else None
+
+    def test_io(self, stream=None):
+        """测试用共享通道 (推送流, 7809 流); 不在运行返回 None 由测试自建。
+
+        stream 传入 Worker 启动时捕获的共享流, 不传则取当前设备页的共享流。
+        """
+        return pick_shared_io(
+            stream if stream is not None else self.shared_stream(),
+            self.shared_mcu())
 
     def pause_param_stream(self):
         """续航测试运行期间让出机器人推送会话，返回是否成功暂停。"""

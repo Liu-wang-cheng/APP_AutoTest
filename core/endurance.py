@@ -20,21 +20,25 @@ import shutil
 import time
 from datetime import datetime
 
-from core.apos.faults import event_name, is_fault_event
-from core.apos.mcu import McuStream
+from core.apos.faults import (event_name, fault_event_from_log_line,
+                              read_remote_fault_events)
+from core.apos.status import (CHARGING_STATUSES, CLEAN_STATUSES,
+                              status_label as _status_label,
+                              translate_status_text)
 from core.apos.service import ParamService
 from core.apos.stream import UploadStream
+from core.apos.test_runtime import (battery as _battery,
+                                    battery_vol as _battery_vol,
+                                    keepalive as _keepalive,
+                                    open_test_io,
+                                    status as _status,
+                                    stream_fresh as _stream_fresh)
 from core.driver import (BASE_DIR, REPORT_SUBDIRS, split_texts,
-                         unique_path)
+                         test_log_path, unique_path)
 from core.logger import get_logger
 
 log = get_logger()
 
-CLEAN_STATUSES = frozenset({
-    "work_status_total_clean", "work_status_area_clean",
-    "work_status_segment_clean", "work_status_curpoint_clean",
-    "work_status_clean",
-})
 #: 满电时如果处于这些状态，说明还有旧的清扫/暂停任务，要先停掉再新开
 TASK_ACTIVE_STATUSES = CLEAN_STATUSES | {
     "work_status_pause", "work_status_base_station_pause",
@@ -70,6 +74,13 @@ WASH_STATUSES = frozenset({
 RETURN_DONE_STATUSES = frozenset({
     "work_status_charging", "work_status_full_charging",
     "work_status_dry_mop",
+})
+#: 已经在基站上的状态(洗拖布/集尘/烘干/充电/对桩): 等它自己继续充电,
+#: 不要再发 find_charger(用户 2026-12-02: 洗拖布时被误触发回充)。
+AT_BASE_STATUSES = RETURN_STATUSES | frozenset({
+    "work_status_base_station", "work_status_base_station_pause",
+    "work_status_collect_dust", "work_status_dry_mop",
+    "work_status_wash_mop", "work_status_wash_mop_pause",
 })
 #: 拖地模式回站洗拖布后等机器人自动继续清扫的最长时间
 WASH_RESUME_TIMEOUT = 10 * 60
@@ -119,12 +130,8 @@ def should_recover_station(status, battery, low_battery, margin=2):
 
 def is_station_fault_event(event):
     """基站侧报错事件(用于报告留痕; 之前 is_fault_event 不收这类事件)。"""
-    e = str(event or "").lower()
-    if "station" not in e:
-        return False
-    return any(k in e for k in ("error", "fault", "block", "short", "open",
-                                "not_in", "out", "full", "stuck",
-                                "detergent", "no_"))
+    from core.apos.faults import is_station_fault
+    return is_station_fault(event)
 
 
 def interrupt_return(svc, status):
@@ -165,6 +172,29 @@ def suite_total_timeout(max_duration, n_combos):
     return max(1, int(max_duration)) * max(1, int(n_combos))
 
 
+def charge_credit_step(prev_battery, prev_ts, battery, now, credit):
+    """电量变化时累计「充电豁免时间」, 让超时随电量变化自动延长。
+
+    只在实际充电升电时计入: 电量从 prev 升到 battery 花费的这段时间
+    加进 credit; 电量下降/不变不计。这样低电充电几个小时不会被固定
+    8 小时超时误杀, 而卡在同一电量不动也不会无限延长。
+    返回 (new_prev_battery, new_prev_ts, new_credit)。
+    """
+    try:
+        battery = int(battery)
+    except (TypeError, ValueError):
+        return prev_battery, prev_ts, credit
+    if battery < 0:
+        return prev_battery, prev_ts, credit
+    if prev_battery is None:
+        return battery, now, credit
+    if battery == prev_battery:
+        return prev_battery, prev_ts, credit
+    if battery > prev_battery:
+        credit += max(0.0, now - prev_ts)
+    return battery, now, credit
+
+
 def _ctype_label(ctype, area=None):
     """清扫类型的中文说明（与循环清扫一致）。"""
     if ctype == "rooms":
@@ -198,51 +228,8 @@ SHUTDOWN_BATTERY = 5
 SAMPLES_NAME = "samples.csv"
 
 
-#: 挡位变化记录里的“当前状态”中文标签
-_STATUS_LABELS = {
-    "work_status_charging": "充电中",
-    "work_status_full_charging": "充满",
-    "work_status_back_charge": "回充中",
-    "work_status_go_charge": "回充中",
-    "work_status_idle": "待机",
-    "work_status_dormant": "休眠",
-    "work_status_error": "故障",
-    "work_status_pause": "暂停",
-    "work_status_base_station": "基站",
-    "work_status_base_station_pause": "基站暂停",
-    "work_status_collect_dust": "集尘中",
-    "work_status_dry_mop": "烘干中",
-    "work_status_wash_mop": "洗拖布",
-    "work_status_wash_mop_pause": "洗拖布暂停",
-    "work_status_back_wash": "回洗拖布",
-    "work_status_back_wash_pause": "回洗暂停",
-    "work_status_explore_map": "建图中",
-    "work_status_remote": "遥控中",
-    "work_status_shutdown": "关机",
-}
-
-
-def _status_label(status):
-    """把 work_status_* 转成挡位记录里可读的中文状态。"""
-    if status in CLEAN_STATUSES:
-        return "清扫中"
-    if status in _STATUS_LABELS:
-        return _STATUS_LABELS[status]
-    return str(status or "运行中").replace("work_status_", "") or "运行中"
-
-
-def status_label(status):
-    """公开的状态中文名(报告/日志用)。"""
-    return _status_label(status)
-
-
-_STATUS_TOKEN_RE = re.compile(r"work_status_[a-z0-9_]+")
-
-
-def translate_status_text(text):
-    """把任意文本里的 work_status_xxx 换成中文, 报告/日志不再出现英文状态。"""
-    return _STATUS_TOKEN_RE.sub(lambda m: _status_label(m.group(0)),
-                                str(text or ""))
+#: 兼容旧调用: 状态中文名/翻译已收口到 core.apos.status
+status_label = _status_label
 
 
 def can_adjust_levels(status):
@@ -290,16 +277,56 @@ def analyze_pump_adc(samples, windows, min_rise=PUMP_ADC_MIN_RISE,
     peak = max(vals)
     threshold = max(float(min_rise), abs(base) * float(ratio))
     with_rise = 0
+    rises = []
     for a, b in windows:
         seg = [float(v) for t, v in samples
                if isinstance(v, (int, float)) and a - 1.0 <= t <= b + 1.5]
-        if seg and max(seg) - base >= threshold:
+        rise = (max(seg) - base) if seg else None
+        ok = bool(seg and rise >= threshold)
+        if ok:
             with_rise += 1
+        rises.append({"rise": round(rise, 2) if rise is not None else None,
+                      "peak": round(max(seg), 2) if seg else None,
+                      "ok": ok})
     return {"baseline": round(base, 2), "peak": round(peak, 2),
             "rise": round(peak - base, 2),
             "threshold": round(threshold, 2),
             "pulses": len(windows), "with_rise": with_rise,
+            "rises": rises,
             "samples": len(vals)}
+
+
+def pump_interval_valid(interval, period_s=None, paused=False):
+    """两次出水之间的间隔是否算“正常出水间隔”。
+
+    转场/回充/回洗/重定位期间会停泵, 这段间隔不能进入平均值; 没有这些
+    标记时, 明显超过固定泵周期(>1.5 倍 + 1 秒)的间隔也视为停泵时段。
+    """
+    if not interval or interval <= 0 or paused:
+        return False
+    if period_s and interval > float(period_s) * 1.5 + 1.0:
+        return False
+    return True
+
+
+def apply_water_volume(result, inc, shm):
+    """累计实际出水量。
+
+    ★ 设备日志 `UpdateWaterVolume ... increment:1.503ml, shm:90ml->90ml`:
+      `increment` 才是本次新增出水量; `shm` 是固定设定值(实测一直 90),
+      不能当累计总量, 否则界面永远显示 90mL(用户 2026-12-02)。
+    """
+    try:
+        inc = max(0.0, float(inc))
+    except (TypeError, ValueError):
+        inc = 0.0
+    total = round(float(result.get("water_total_ml") or 0.0) + inc, 3)
+    result["water_total_ml"] = total
+    try:
+        result["water_shm_ml"] = int(shm)
+    except (TypeError, ValueError):
+        pass
+    return total
 
 
 def add_water_change(changes, ts, kind, value, window=3.0):
@@ -337,7 +364,7 @@ def charge_decision(battery, status, attempts, now, next_try):
         return "ready"
     if battery < 0 or not status:
         return "wait"
-    if battery < 100 and status not in RETURN_STATUSES and now >= next_try:
+    if battery < 100 and status not in AT_BASE_STATUSES and now >= next_try:
         return "fail" if attempts >= 3 else "attempt"
     return "wait"
 
@@ -541,107 +568,6 @@ def prune_runs(root=None, keep=KEEP_RUNS, protect=(), log_fn=None):
     return removed
 
 
-def _status(st):
-    v = st.values().get("/CleanTask/CleanAppStatus")
-    if isinstance(v, dict):
-        return str(v.get("CleanAppStatus") or "")
-    return str(v or "")
-
-
-def _keepalive(st, state, log_fn, ip, paths):
-    """推送流看门狗：断了就重新 Init（退避重试，失败 30 秒后再来一轮）。
-
-    ★ 不要用 `UploadStream.restart()` 单次调用：它失败后会把值清空、
-      句柄变成 -1，后续挡位事件全部发不出去（实测）。这里直接 start 重试。
-    ★ 机器人侧释放旧会话需要几秒，1 秒间隔连续重试基本都撞在释放窗口里
-      （实测：3 次全失败，30 秒后一次成功），所以改成 0/3/5 秒退避。
-    """
-    now = time.time()
-    # 先做一次保活读：和上位机一样主动维持推送会话，别等它静默后再重连
-    _poke_stream(st, paths, state)
-    if now < state.get("next_try", 0.0):
-        return False                  # 失败后的冷却期（不分句柄是否还在）
-    if st.running:
-        last = st.last_event() or 0.0
-        since = state.setdefault("since", now)
-        if not last or last < since:
-            # 刚订阅/刚重连还没收到第一条推送：给 90 秒宽限。
-            # ★ 没有这个宽限，刚开流就会因为"从未收到事件"被判死 → 重启 →
-            #   又没等到第一条 → 再重启，循环里永远收不到数据（电量一直是 -1）。
-            if now - since < 90:
-                return False
-        elif now - last < 60:
-            return False
-    state["last_restart"] = now
-    for delay in (0.0, 3.0, 5.0):
-        if delay:
-            time.sleep(delay)
-        try:
-            if st.start(ip, paths, preserve=True):
-                state["next_try"] = 0.0
-                state["since"] = time.time()   # 重新计时宽限
-                log_fn("[推送] 数据流已重新订阅")
-                return True
-        except Exception:
-            pass
-    state["next_try"] = time.time() + 30
-    log_fn("[推送] 重连未成功，30 秒后重试")
-    return False
-
-
-def _battery(st):
-    v = st.values().get("/BatteryBattery/BatteryLevel")
-    try:
-        return int(v)
-    except (TypeError, ValueError):
-        return -1
-
-
-def _stream_fresh(st, max_age=20.0):
-    """推送通道是否新鲜（最近 max_age 秒内收到过推送）。
-
-    ★ 会话静默后 SDK 的 SendEvent 仍可能返回"成功"，但事件到不了机器人
-      （实测：APP 把吸力切到 1，续航重发 4 无效，直到推流重建后才生效）。
-    """
-    if st is None or not getattr(st, "running", False):
-        return False
-    try:
-        last = st.last_event() or 0.0
-    except Exception:
-        return False
-    return bool(last) and (time.time() - last) <= max_age
-
-
-def _poke_stream(st, paths, state, interval=20.0):
-    """在推流句柄上做一次轻量读，保活订阅（上位机同款做法）。
-
-    ★ 机器人侧推送约 35 秒无交互会自己停；设备参数页的 ParamService 就是靠
-      周期性的"保活读"维持的（见 service.py 的 _loop）。续航只被动收推送，
-      空闲（等充满电/等低电）时必然掉订阅 —— 这是反复"重新订阅"的根源。
-    """
-    now = time.time()
-    if now - state.get("last_poke", 0.0) < interval:
-        return False
-    state["last_poke"] = now
-    if st is None:
-        return False
-    try:
-        st.read(paths, timeout_ms=1500)
-        return True
-    except Exception:
-        return False
-
-
-def _battery_vol(st):
-    """电池电压，统一成 V（设备属性是 mV，如 22895）。"""
-    v = st.values().get("/BatteryBattery/BatteryVol")
-    try:
-        f = float(v)
-    except (TypeError, ValueError):
-        return None
-    return round(f / 1000.0, 2) if f > 100 else round(f, 2)
-
-
 def compute_ten_percent(samples, start_battery=100, low_battery=20):
     """从采样里取每 10% 电量节点（含起始电量与低电阈值）。
 
@@ -773,7 +699,8 @@ def run_shutdown_endurance(ip, low_battery=20, shutdown_battery=SHUTDOWN_BATTERY
                 "shutdown_%s" % stamp))))
     os.makedirs(base, exist_ok=True)
     csv_path = os.path.join(base, SAMPLES_NAME)
-    run_log = os.path.join(base, "run.log")
+    run_log = test_log_path(BASE_DIR, "endurance_shutdown",
+                            os.path.basename(base))
 
     def _log(msg):
         line = "[%s] %s" % (_now(), msg)
@@ -883,8 +810,7 @@ def run_shutdown_endurance(ip, low_battery=20, shutdown_battery=SHUTDOWN_BATTERY
 
             # 接上充电器时电量会回升，测不到关机
             if (battery >= 0 and battery > result["start_battery"] + 2
-                    and status in ("work_status_charging",
-                                   "work_status_full_charging")):
+                    and status in CHARGING_STATUSES):
                 if charge_guard is None:
                     charge_guard = now
                 elif now - charge_guard > 120:
@@ -985,7 +911,8 @@ def parse_combos(text):
 def run_endurance_suite(ip, combos=None, out_dir=None, stop_on_fail=False,
                         report=True, shutdown_after=False, shutdown_kwargs=None,
                         log_fn=None, stop_event=None, on_state=None,
-                        max_duration=8 * 3600, stream=None, **run_kwargs):
+                        max_duration=8 * 3600, stream=None, mcu=None,
+                        **run_kwargs):
     """连续跑多个模式/挡位组合，每个组合等满电后开始，结束生成汇总 Excel。
 
     shutdown_after=True 时，最后一个组合低电回充后不再充电，直接转入
@@ -1006,7 +933,8 @@ def run_endurance_suite(ip, combos=None, out_dir=None, stop_on_fail=False,
                 "reports", REPORT_SUBDIRS["endurance"],
                 "endurance_suite_%s" % stamp))))
     os.makedirs(base, exist_ok=True)
-    suite_log = os.path.join(base, "suite.log")
+    suite_log = test_log_path(BASE_DIR, "endurance_suite",
+                              os.path.basename(base), "suite.log")
 
     def _log(msg):
         line = "[%s] %s" % (_now(), msg)
@@ -1049,16 +977,17 @@ def run_endurance_suite(ip, combos=None, out_dir=None, stop_on_fail=False,
         elif ctype == "curpoint":
             name += "_point"
         run_dir = os.path.join(base, name)
-        _log("[组合 %d/%d] %s 吸力%s 水量%s%s 开始（超时上限 %s）"
+        _log("[组合 %d/%d] %s 吸力%s 水量%s%s 开始（超时上限 %s，充电时间自动延长）"
              % (idx, len(combos), mode, fan, water,
                 "" if ctype == "total" else "（%s）" % _ctype_label(ctype, area),
-                _fmt_duration(min(max_duration, remaining))))
+                _fmt_duration(max_duration)))
         result, d = run_endurance(ip, mode=mode, fan_level=fan,
                                   water_level=water, out_dir=run_dir,
                                   log_fn=_log, stop_event=stop_event,
                                   on_state=on_state,
-                                  max_duration=min(max_duration, remaining),
-                                  stream=stream, clean_type=ctype, area=area,
+                                  max_duration=max_duration,
+                                  stream=stream, mcu=mcu,
+                                  clean_type=ctype, area=area,
                                   **run_kwargs)
         dirs.append(d)
         entries.append({"mode": mode, "fan": fan, "water": water,
@@ -1068,6 +997,8 @@ def run_endurance_suite(ip, combos=None, out_dir=None, stop_on_fail=False,
                         if result.get("kind") == "shutdown"
                         else result.get("wall_seconds"),
                         "reason": result.get("end_reason")})
+        # 本组合实际充电耗时也计入总预算, 避免多组合时后续组合被误判超时
+        suite_deadline += float(result.get("charge_seconds") or 0.0)
         _log("[组合 %d/%d] 结束：%s（%s）"
              % (idx, len(combos),
                 "完成" if result.get("completed") else "未完成",
@@ -1244,8 +1175,15 @@ def render_report(result):
         lv = chosen.get("level")
         outs = [x for x in outflows
                 if lv is not None and str(x.get("level")) == str(lv)]
-        mls = [x.get("water_ml") for x in outs
+        # 出水量用 UpdateWaterVolume 的 increment 累计(脉冲本身不带水量)
+        sessions = [x for x in (result.get("water_sessions") or [])
+                    if lv is not None and str(x.get("level")) == str(lv)]
+        mls = [x.get("water_ml") for x in sessions
                if isinstance(x.get("water_ml"), (int, float))]
+        if not mls:
+            # 兼容旧结果/测试数据: 脉冲记录里直接带了水量
+            mls = [x.get("water_ml") for x in outs
+                   if isinstance(x.get("water_ml"), (int, float))]
         lines += ["### 水泵参数与出水量（当前挡位）", "",
                   "| 挡位 | 出水时间(ms) | 周期(ms) | 出水次数 | 出水量(mL) |",
                   "| --- | --- | --- | --- | --- |",
@@ -1270,11 +1208,11 @@ def render_report(result):
                          "按相对基线判断，不作为失败。")
             lines.append("")
     if outflows:
-        lines.append("### 出水脉冲（间隔=挡位固定周期）")
+        lines.append("### 出水次数明细（间隔=挡位固定周期）")
         lines.append("")
         lines.append("| 序号 | 开始时间 | 出水时长 | 距上次出水 | 出水量(mL)"
-                     " | 累计(mL) | 挡位 |")
-        lines.append("| --- | --- | --- | --- | --- | --- | --- |")
+                     " | 累计(mL) | 挡位 | 泵ADC上升 |")
+        lines.append("| --- | --- | --- | --- | --- | --- | --- | --- |")
         for i, item in enumerate(outflows, 1):
             dur = ("%.1f 秒" % item["duration_s"]
                    if item.get("duration_s") is not None else "未结束")
@@ -1284,11 +1222,17 @@ def render_report(result):
                   if item.get("water_ml") is not None else "—")
             total = ("%.2f" % item["total_ml"]
                      if item.get("total_ml") is not None else "—")
-            lines.append("| %d | %s | %s | %s | %s | %s | %s |"
+            adc = "—"
+            if item.get("adc_rise") is not None:
+                adc = ("%s +%.1f" % ("✓" if item.get("adc_ok") else "✗",
+                                     item["adc_rise"]))
+            lines.append("| %d | %s | %s | %s | %s | %s | %s | %s |"
                          % (i,
-                            datetime.fromtimestamp(item["start_ts"])
+                            datetime.fromtimestamp(
+                                item.get("start_local", item["start_ts"]))
                             .strftime("%H:%M:%S"),
-                            dur, gap, ml, total, item.get("level", "—")))
+                            dur, gap, ml, total, item.get("level", "—"),
+                            adc))
     else:
         lines.append("- 全程未检测到出水（仅扫模式 / 水量挡位 0）。")
     sessions = result.get("water_sessions") or []
@@ -1385,7 +1329,7 @@ def run_endurance(ip, mode="sweepOnly", fan_level=4, water_level=0,
                   low_battery=20, sample_interval=15.0,
                   wait_full_timeout=4 * 3600, max_duration=8 * 3600,
                   out_dir=None, log_fn=None, stop_event=None,
-                  on_state=None, stream=None,
+                  on_state=None, stream=None, mcu=None,
                   clean_type="total", area=None):
     """执行一次完整续航测试，返回结果 dict 并落盘报告。
 
@@ -1399,7 +1343,8 @@ def run_endurance(ip, mode="sweepOnly", fan_level=4, water_level=0,
                 "endurance_%s" % stamp))))
     os.makedirs(base, exist_ok=True)
     csv_path = os.path.join(base, SAMPLES_NAME)
-    run_log = os.path.join(base, "run.log")
+    run_log = test_log_path(BASE_DIR, "endurance",
+                            os.path.basename(base))
 
     def _log(msg):
         line = "[%s] %s" % (_now(), msg)
@@ -1417,25 +1362,12 @@ def run_endurance(ip, mode="sweepOnly", fan_level=4, water_level=0,
     # ★ 共用推送会话(用户 2026-11-27): 传入 stream=设备页的流就直接用,
     #   不再另开会话 —— 多个 libapos 推送会话会互相挤掉订阅。
     #   设备页的宽订阅本来就包含下面 4 条路径, 会话活着时无需重订。
-    own_stream = stream is None
-    st = stream if stream is not None else UploadStream()
     paths = ["/BatteryBattery/BatteryLevel", "/BatteryBattery/BatteryVol",
              "/CleanTask/CleanAppStatus", "/MotorFan/Speed",
              PUMP_ADC_PATH]
-    if own_stream or not getattr(st, "running", False):
-        connected = False
-        for _ in range(3):
-            if st.start(ip, paths):
-                connected = True
-                break
-            time.sleep(1.5)
-        if not connected:
-            raise RuntimeError("APOS 推送流连接失败: %s" % ip)
-    mcu = McuStream()
-    try:
-        mcu.start(ip)
-    except Exception:
-        mcu = None
+    # ★ 设备页已有一条 7809 调试流时直接复用, 测试不再开第二条(AP 共存更省带宽)
+    st, mcu, own_stream, own_mcu = open_test_io(
+        ip, stream=stream, mcu=mcu, paths=paths, attempts=3, delay=1.5)
     svc = ParamService(None, stream=st, mcu=mcu)
 
     # 清扫类型(与循环清扫一致): total / curpoint / rooms / zones
@@ -1449,6 +1381,8 @@ def run_endurance(ip, mode="sweepOnly", fan_level=4, water_level=0,
         "restarts": 0, "events": [], "samples": [],
         "clean_type": clean_type, "area": area,
     }
+    #: 充电豁免时间(电量上升时累计, 用于自动延长超时)
+    charge_credit = 0.0
     samples = result["samples"]
     clean_started = False       # 只有真正启动过清扫，结束时才清任务
     result["start_time"] = _now()
@@ -1559,9 +1493,13 @@ def run_endurance(ip, mode="sweepOnly", fan_level=4, water_level=0,
             pass
 
         # 1) 等满电
-        log_fn("[准备] 等待满电（最多 %d 分钟）…" % (wait_full_timeout // 60))
+        log_fn("[准备] 等待满电（最多 %d 分钟，充电时间自动延长）…"
+               % (wait_full_timeout // 60))
         full_deadline = time.time() + wait_full_timeout
-        last_note = 0
+        full_credit = 0.0
+        full_last_batt = None
+        full_batt_ts = None
+        last_note_battery = None
         ka = {"last_restart": 0.0}
         charge_attempts = 0
         next_charge_try = 0.0
@@ -1569,12 +1507,14 @@ def run_endurance(ip, mode="sweepOnly", fan_level=4, water_level=0,
             now = time.time()
             battery = _battery(st)
             status = _status(st)
+            full_last_batt, full_batt_ts, full_credit = charge_credit_step(
+                full_last_batt, full_batt_ts, battery, now, full_credit)
             _keepalive(st, ka, log_fn, ip, paths)
             if stop_requested():
                 result["failure_reason"] = "manual_stop"
                 raise _EnduranceAbort("用户停止")
             emit_state(battery, status, 0.0)
-            if now > full_deadline:
+            if now > full_deadline + full_credit:
                 raise RuntimeError("等待满电超时（当前电量：%s，状态：%s）"
                                    % (_pct_text(battery),
                                       _status_label(status) or "未知"))
@@ -1602,8 +1542,8 @@ def run_endurance(ip, mode="sweepOnly", fan_level=4, water_level=0,
                          status or "未知"))
                 svc.start_find_charger()
                 next_charge_try = now + 60
-            if now - last_note > 60:
-                last_note = now
+            if battery >= 0 and battery != last_note_battery:
+                last_note_battery = battery
                 log_fn("[准备] 当前电量：%s，状态：%s，继续等待…"
                        % (_pct_text(battery), _status_label(status) or "未知"))
             for _ in range(10):
@@ -1686,14 +1626,22 @@ def run_endurance(ip, mode="sweepOnly", fan_level=4, water_level=0,
             names = {"mode": "模式", "fan": "吸力", "water": "水量"}
             desc = " ".join("%s=%s" % (names[ch], plan[ch])
                             for ch in ("mode", "fan", "water") if ch in plan)
-            log_fn("[设置] 下发 %s（当前转速 %s%s）"
-                   % (desc, sp, "" if ok_all else "，下发失败"))
+            # 只有本次下发了吸力才打印当前转速; 单独下发水量/模式时转速无关
+            extra = ("（当前转速 %s）" % (sp if sp is not None else "—")) \
+                if "fan" in plan else ""
+            failed = [names[ch] for ch, ok in oks.items() if not ok]
+            suffix = ("，下发失败: " + "、".join(failed)) if failed else ""
+            log_fn("[设置] 下发 %s%s%s" % (desc, extra, suffix))
             return ok_all
 
         # 3) 主循环
         t0 = None
         segment_start = None
         clean_seconds = 0.0
+        #: 充电豁免时间: 电量每升一次, 把这次升电实际花的时间加进超时预算
+        charge_credit = 0.0
+        last_batt = None
+        batt_ts = None
         last_status = ""
         last_sample = 0.0
         last_reassert = 0.0
@@ -1708,7 +1656,10 @@ def run_endurance(ip, mode="sweepOnly", fan_level=4, water_level=0,
         end_reason = ""
         last_mcu_ts = time.time()
         last_pulse_ts = 0.0        # 上一次水泵开泵时间（算周期间隔）
+        pump_period_s = None       # 当前挡位的固定出水周期(秒)
+        gap_paused = False         # 两次出水之间是否发生过转场/回充/重定位
         open_pulse = None          # 当前正在开的这一次泵（周期脉冲）
+        last_water_key = None      # UpdateWaterVolume 去重(重连可能重放日志)
         fan_obs = None
         fan_bad_since = None
         water_cur = None
@@ -1745,12 +1696,44 @@ def run_endurance(ip, mode="sweepOnly", fan_level=4, water_level=0,
                     events.append(label)
             return "、".join(events) if events else "未捕获到故障事件"
 
+        # 7809 文本流可能漏掉具体硬件事件; 开测先记一份 shm 事件名快照,
+        # 进入故障后用 SSH 读取新增事件名(用户 2026-12-02: 只看得到故障状态)。
+        remote_fault_seen = set()
+        try:
+            remote_fault_seen = set(read_remote_fault_events(ip))
+        except Exception:
+            pass
+        remote_fault_ts = 0.0
+
         while True:
             now = time.time()
             reconnected = _keepalive(st, ka, log_fn, ip, paths)
             battery = _battery(st)
             status = _status(st)
             cleaning = status in CLEAN_STATUSES
+            if t0 is not None and not cleaning:
+                # 回充/回洗/基站任务等非清扫状态导致的停泵, 不能算进正常出水间隔
+                gap_paused = True
+            if status == "work_status_error" and now - remote_fault_ts > 60:
+                remote_fault_ts = now
+                try:
+                    for ev in read_remote_fault_events(ip):
+                        if ev in remote_fault_seen:
+                            continue
+                        remote_fault_seen.add(ev)
+                        if any(f.get("event") == ev
+                               for f in result["faults"]):
+                            continue
+                        cn = event_name(ev) or ev
+                        result["faults"].append(
+                            {"ts": now, "event": ev, "name": cn,
+                             "status": status, "detail": "设备 shm 事件日志"})
+                        event("故障事件", ev)
+                except Exception:
+                    pass
+            if t0 is not None:
+                last_batt, batt_ts, charge_credit = charge_credit_step(
+                    last_batt, batt_ts, battery, now, charge_credit)
             adc = st.values().get(PUMP_ADC_PATH)
             if isinstance(adc, (int, float)):
                 adc_samples.append((now, float(adc)))
@@ -1778,14 +1761,25 @@ def run_endurance(ip, mode="sweepOnly", fan_level=4, water_level=0,
                 result["interrupts"] = result.get("interrupts", 0) + 1
                 if status == "work_status_base_station_pause":
                     why = "基站任务暂停恢复"
+                    detail = ("%s 状态 %s，结束基站任务并重新下发清扫"
+                              % (_pct_text(battery), status or "未知"))
                 elif status == "work_status_error":
+                    # 故障恢复: 下发“继续清扫”, 不要停掉任务重开
                     why = "异常恢复继续清扫"
+                    detail = ("%s 状态 %s，故障恢复，下发继续清扫"
+                              % (_pct_text(battery), status or "未知"))
                 else:
                     why = "打断回充/回洗"
-                event(why, "%s%% 状态 %s，结束回站/基站任务并重新下发清扫"
-                      % (_pct_text(battery), status or "未知"))
-                interrupt_return(svc, status)
-                time.sleep(1)
+                    detail = ("%s 状态 %s，结束回充/回洗任务并重新下发清扫"
+                              % (_pct_text(battery), status or "未知"))
+                event(why, detail)
+                if status == "work_status_error":
+                    if not svc.continue_clean():
+                        log_fn("[恢复] 继续清扫下发失败，等待下一次恢复重试")
+                    time.sleep(1)
+                else:
+                    interrupt_return(svc, status)
+                    time.sleep(1)
             elif t0 is not None and is_wash_wait(mode, status):
                 if wash_since is None:
                     wash_since = now
@@ -1839,13 +1833,17 @@ def run_endurance(ip, mode="sweepOnly", fan_level=4, water_level=0,
                     # 回洗拖布信号：任务中回洗/回洗拖布相关事件（不同固件叫法
                     # 可能是 go_back_mop_after_clean / back_wash / wash_mop…）
                     low = line.lower()
-                    ts = _line_ts(line, now, ka)
+                    # 设备日志时间只用来算脉冲时长/间隔; 报告里显示的时间
+                    # 一律用本机收到日志的时间(北京时间), 不用机器人时钟。
+                    dev_ts = _line_ts(line, now, ka)
+                    ts = now
                     if any(k in low for k in ("go_back_mop", "back_wash",
                                               "wash_mop")):
                         wash_signal_ts = now
                     if "clean_location_success" in line:
                         location_ok = True
                     if "Enter transition path type" in line:
+                        gap_paused = True
                         if not in_transition:
                             in_transition = True
                             # 转场期间水泵也会停, 水量记录同步标一条「转场 0」
@@ -1867,6 +1865,7 @@ def run_endurance(ip, mode="sweepOnly", fan_level=4, water_level=0,
                             or "Relocation ---------------------------" in line
                             or "OnRelocaWaitLocaRet" in line):
                         reloc_active = True
+                        gap_paused = True
                         last_reloc_ts = now
                     if ("relocation success" in line
                             or "relocation fail" in line
@@ -1874,12 +1873,8 @@ def run_endurance(ip, mode="sweepOnly", fan_level=4, water_level=0,
                             or "Relocation---------" in line):
                         reloc_active = False
                     # 故障事件：同一事件 5 秒内只记一次（一条故障会打多行日志）
-                    fm = re.search(
-                        r"(?:Recv event_id\s+|tpc:/hardware/error id:"
-                        r"|event_id:\s*|event:)([a-z][a-z0-9_]+)", line)
-                    if fm and (is_fault_event(fm.group(1))
-                               or is_station_fault_event(fm.group(1))):
-                        ev = fm.group(1)
+                    ev = fault_event_from_log_line(line)
+                    if ev:
                         items = result["faults"]
                         if not (items and items[-1]["event"] == ev
                                 and now - items[-1]["ts"] < 5):
@@ -1961,6 +1956,7 @@ def run_endurance(ip, mode="sweepOnly", fan_level=4, water_level=0,
                              "open_ms": int(m.group(2)),
                              "period_ms": int(m.group(3)),
                              "kind": "设置"})
+                        pump_period_s = int(m.group(3)) / 1000.0
                         continue
                     # 实际工作周期（湿拖循环用）：period_open_time/period_time
                     m = re.search(
@@ -1974,6 +1970,7 @@ def run_endurance(ip, mode="sweepOnly", fan_level=4, water_level=0,
                              "open_ms": int(m.group(1)),
                              "period_ms": int(m.group(2)),
                              "kind": "实际"})
+                        pump_period_s = int(m.group(2)) / 1000.0
                         continue
                     m = re.search(r"SetCleanType:\s*(CLEAN_TYPE_[A-Z_]+)",
                                   line)
@@ -2000,11 +1997,18 @@ def run_endurance(ip, mode="sweepOnly", fan_level=4, water_level=0,
                         lvl = int(m.group(1))
                         if lvl <= 0:
                             continue
-                        interval = (ts - last_pulse_ts) if last_pulse_ts \
+                        interval = (dev_ts - last_pulse_ts) if last_pulse_ts \
                             else None
-                        last_pulse_ts = ts
-                        rec = {"start_ts": ts, "stop_ts": None,
+                        # 实际出水间隔: 排除转场/回充/重定位等停泵时段;
+                        # 没有这些标记时, 明显超过固定周期的间隔也不计入。
+                        interval_valid = pump_interval_valid(
+                            interval, pump_period_s, gap_paused)
+                        last_pulse_ts = dev_ts
+                        gap_paused = False
+                        rec = {"start_ts": dev_ts, "stop_ts": None,
+                               "start_local": now, "stop_local": None,
                                "duration_s": None, "interval_s": interval,
+                               "interval_valid": interval_valid,
                                "water_ml": None, "total_ml": None,
                                "level": lvl}
                         result["water_outflows"].append(rec)
@@ -2012,9 +2016,10 @@ def run_endurance(ip, mode="sweepOnly", fan_level=4, water_level=0,
                         continue
                     if "period_2_close_pump" in line:
                         if open_pulse is not None:
-                            open_pulse["stop_ts"] = ts
+                            open_pulse["stop_ts"] = dev_ts
+                            open_pulse["stop_local"] = now
                             open_pulse["duration_s"] = round(
-                                max(0.0, ts - open_pulse["start_ts"]), 3)
+                                max(0.0, dev_ts - open_pulse["start_ts"]), 3)
                             open_pulse = None
                         water_on = False
                         continue
@@ -2027,14 +2032,17 @@ def run_endurance(ip, mode="sweepOnly", fan_level=4, water_level=0,
                             tot = int(pm.group(3))
                         except ValueError:
                             continue
-                        if tot >= 0:
-                            result["water_total_ml"] = max(
-                                int(result.get("water_total_ml") or 0), tot)
+                        key = (round(float(ts), 3), round(inc, 4), tot)
+                        if key == last_water_key:
+                            continue
+                        last_water_key = key
+                        total = apply_water_volume(result, inc, tot)
                         em = re.search(r"elapsed:(\d+)ms", line)
                         result.setdefault("water_sessions", []).append({
                             "ts": ts,
                             "water_ml": round(inc, 2),
-                            "total_ml": tot,
+                            "total_ml": total,
+                            "shm_ml": tot,
                             "elapsed_s": (int(em.group(1)) / 1000.0
                                           if em else None),
                             "level": water_cur if water_cur is not None
@@ -2090,6 +2098,8 @@ def run_endurance(ip, mode="sweepOnly", fan_level=4, water_level=0,
                 event("状态变化", status)
                 if cleaning and t0 is None:
                     t0 = now
+                    last_batt = battery
+                    batt_ts = now
                     start_fail_streak = 0
                     result["clean_start_ts"] = now
                     event("开始计时", "实际清扫开始")
@@ -2097,6 +2107,8 @@ def run_endurance(ip, mode="sweepOnly", fan_level=4, water_level=0,
                     samples.append({"ts": now, "battery": battery,
                                     "battery_vol": _battery_vol(st),
                                     "status": status, "clean_seconds": 0,
+                                    "fan_level": fan_obs if fan_obs is not None
+                                    else fan_level,
                                     "fan_speed": st.values().get(
                                         "/MotorFan/Speed"),
                                     "fan_value": (mcu.values() or {}).get(
@@ -2155,6 +2167,8 @@ def run_endurance(ip, mode="sweepOnly", fan_level=4, water_level=0,
                 samples.append({"ts": now, "battery": battery,
                                 "battery_vol": _battery_vol(st),
                                 "status": status, "clean_seconds": accum,
+                                "fan_level": fan_obs if fan_obs is not None
+                                else fan_level,
                                 "fan_speed": fan_speed,
                                 "fan_value": fan_value,
                                 "water_level": water_cur
@@ -2187,6 +2201,8 @@ def run_endurance(ip, mode="sweepOnly", fan_level=4, water_level=0,
                 samples.append({"ts": now, "battery": battery,
                                 "battery_vol": _battery_vol(st),
                                 "status": status, "clean_seconds": accum,
+                                "fan_level": fan_obs if fan_obs is not None
+                                else fan_level,
                                 "fan_speed": st.values().get(
                                     "/MotorFan/Speed"),
                                 "fan_value": (mcu.values() or {}).get(
@@ -2212,42 +2228,64 @@ def run_endurance(ip, mode="sweepOnly", fan_level=4, water_level=0,
                 if status == "work_status_error":
                     # 不清故障：清故障状态等于把当前任务也清掉（用户 2026-11-26）
                     # 直接重新下发清扫，让机器人自己恢复后继续跑
-                    event("清扫故障恢复", "%s%% 状态 %s，直接继续清扫"
+                    event("清扫故障恢复", "%s%% 状态 %s，下发继续清扫"
                           % (battery, status))
                 else:
                     if wash_continue:
-                        event("回洗完成继续清扫", "%s%% %s" % (battery, status))
+                        event("回洗后重启清扫", "%s%% %s" % (battery, status))
                     else:
-                        event("提前完成重启清扫", "%s%% %s" % (battery, status))
+                        event("清扫结束重启清扫", "%s%% %s" % (battery, status))
                 wash_continue = False
-                svc.set_clean_mode(mode)
-                start_clean()
-                ok = False
-                end = time.time() + 15
-                while time.time() < end:
-                    if _status(st) in CLEAN_STATUSES:
-                        ok = True
-                        break
-                    time.sleep(0.5)
-                if ok:
-                    start_fail_streak = 0
-                    location_ok = False
-                    initial_settings_sent = False
-                    event("重启清扫成功", "%s%%" % _battery(st))
-                else:
-                    start_fail_streak += 1
-                    event("重启清扫失败", "连续 %d 次，状态 %s"
-                          % (start_fail_streak, _status(st)))
-                    if start_fail_streak >= 3:
-                        result["failure_reason"] = "start_failed"
-                        raise _EnduranceAbort(
-                            "连续 3 次启动清扫失败（故障事件：%s）"
-                            % fault_summary())
+                resumed = False
+                if status == "work_status_error":
+                    # 故障恢复优先“继续原清扫任务”, 不行再重开
+                    svc.continue_clean()
+                    end = time.time() + 15
+                    while time.time() < end:
+                        if _status(st) in CLEAN_STATUSES:
+                            resumed = True
+                            break
+                        time.sleep(0.5)
+                    if resumed:
+                        start_fail_streak = 0
+                        location_ok = False
+                        initial_settings_sent = False
+                        event("故障恢复成功", "继续原清扫任务")
+                    else:
+                        event("继续清扫未生效", "改为重新下发清扫")
+                if not resumed:
+                    svc.set_clean_mode(mode)
+                    start_clean()
+                    ok = False
+                    end = time.time() + 15
+                    while time.time() < end:
+                        if _status(st) in CLEAN_STATUSES:
+                            ok = True
+                            break
+                        time.sleep(0.5)
+                    if ok:
+                        start_fail_streak = 0
+                        location_ok = False
+                        initial_settings_sent = False
+                        event("重启清扫成功", "%s%%" % _battery(st))
+                    else:
+                        start_fail_streak += 1
+                        event("重启清扫失败", "连续 %d 次，状态 %s"
+                              % (start_fail_streak, _status(st)))
+                        if start_fail_streak >= 3:
+                            result["failure_reason"] = "start_failed"
+                            raise _EnduranceAbort(
+                                "连续 3 次启动清扫失败（故障事件：%s）"
+                                % fault_summary())
                 now = time.time()
 
-            # 单组合超时：从实际开始清扫计时（等满电的时间不算，另有 4 小时上限）
-            if t0 is not None and now - t0 > max_duration:
-                end_reason = "测试超时（%d 小时）" % (max_duration // 3600)
+            # 单组合超时：从实际开始清扫计时（等满电的时间不算，另有 4 小时
+            # 上限）；低电充电几小时会按电量上升自动延长，不占用清扫预算。
+            if (t0 is not None
+                    and now - t0 > max_duration + charge_credit):
+                end_reason = ("测试超时（清扫 %d 小时 + 充电豁免 %s）"
+                              % (max_duration // 3600,
+                                 _fmt_duration(charge_credit)))
                 result["return_status"] = status
                 result["return_time"] = now
                 result["return_battery"] = battery
@@ -2261,6 +2299,18 @@ def run_endurance(ip, mode="sweepOnly", fan_level=4, water_level=0,
                        for x in (result.get("water_outflows") or [])
                        if x.get("stop_ts") is not None]
             result["pump_adc"] = analyze_pump_adc(adc_samples, windows)
+            # 把每个出水脉冲窗口的泵 ADC 上升结果回填到对应记录,
+            # 报告里可以逐条核对“出水次数 ↔ 泵电流启动”
+            rises = result["pump_adc"].get("rises") or []
+            k = 0
+            for rec in result.get("water_outflows") or []:
+                if rec.get("stop_ts") is None:
+                    continue
+                if k < len(rises):
+                    rec["adc_rise"] = rises[k].get("rise")
+                    rec["adc_peak"] = rises[k].get("peak")
+                    rec["adc_ok"] = rises[k].get("ok")
+                k += 1
 
         if segment_start is not None:
             clean_seconds += time.time() - segment_start
@@ -2319,11 +2369,12 @@ def run_endurance(ip, mode="sweepOnly", fan_level=4, water_level=0,
                 log_fn("[清理] 清除临时划区失败: %s" % e)
         if own_stream:
             st.stop()          # 共享流不归本函数管, 交给设备页
-        if mcu is not None:
-            mcu.stop()
+        if own_mcu and mcu is not None:
+            mcu.stop()         # 共享 7809 流由设备页管理
 
     result.setdefault("clean_seconds", 0)
     result.setdefault("wall_seconds", 0)
+    result["charge_seconds"] = round(charge_credit, 1)
     result.setdefault("task_seconds", result.get("wall_seconds", 0))
     result.setdefault("return_battery", None)
     result.setdefault("return_status", "")

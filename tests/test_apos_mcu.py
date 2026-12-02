@@ -32,6 +32,8 @@ def test_decode_value_frame():
     f = bytearray(_frame(1009, 134, {57: 9, 65: 0, 66: 255,
                                      82: 1, 91: 18, 92: 50, 93: 100}))
     struct.pack_into("<HHH", f, 40, 1, 768, 0)   # 超声2/3/4
+    f[131] = 0x84                               # 后左: 左中|远近
+    f[132] = 0x86                               # 后右: 右中|左中|远近
     f = bytes(f)
     s = McuStream()
     s._decode(f)
@@ -45,6 +47,8 @@ def test_decode_value_frame():
     assert vals["/Mcu/FanValue"] == 18
     assert vals["/Mcu/MidBrushValue"] == 50
     assert vals["/Mcu/SideBrushValue"] == 100
+    assert vals["/IrRecvBackLeft/Data"] == 0x84
+    assert vals["/IrRecvBackRight/Data"] == 0x86
 
 
 def test_decode_other_sensor_frame():
@@ -64,6 +68,19 @@ def test_decode_other_sensor_frame():
     assert vals["/Mcu/OpticalFlowX"] == -8649
     assert vals["/Mcu/PitchAngle"] == round(13.4659 * 0.0572957795130823, 2)
     assert vals["/Mcu/RollAngle"] == round(-3.763 * 0.0572957795130823, 2)
+
+
+def test_mcu_sub_prefixes_only_needed_frames():
+    """只订阅解析用的 (type, subtype); 不把地图/点云大帧拉下来(省带宽)."""
+    import struct
+    from core.apos.mcu import SUB_PREFIXES
+    expected = {
+        struct.pack("<HH", 1009, 2001),
+        struct.pack("<HH", 1008, 2001),
+        struct.pack("<HH", 1111, 2001),
+        struct.pack("<HH", 1001, 0),
+    }
+    assert set(SUB_PREFIXES) == expected
 
 
 def test_ignores_other_frames():
@@ -133,6 +150,18 @@ def test_log_frames_are_kept_for_fault_verification():
     lines = s.log_since(0)
     assert any("beep:066" in line for _t, line in lines)
     assert any("rgb_led__home" in line for _t, line in lines)
+
+
+def test_log_gap_marker_is_added_once():
+    """调试流重连时标记日志缺口, 不能静默丢一段日志。"""
+    s = McuStream()
+    text = "11-11 7:14:37.944/SW D/app.cpp:1 before gap\r\n"
+    frame = struct.pack("<HH", 1001, 0) + b"\x00" * 16 + text.encode()
+    s._decode(frame)
+    s._mark_log_gap()
+    s._mark_log_gap()
+    lines = [line for _t, line in s.log_since(0)]
+    assert lines.count("[调试流] 连接中断，日志可能有缺口") == 1
 
 
 def test_parse_fault_verification_beep_led_code():

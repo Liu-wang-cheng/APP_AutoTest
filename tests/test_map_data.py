@@ -348,3 +348,31 @@ def test_rooms_display_sorted_by_id(qapp):
 
     assert rooms_text([3, 1, 2]) == "房间1 房间2 房间3"
     assert rooms_text("房间5 房间2") == "房间2 房间5"
+
+
+def test_fetch_map_isolated_reuses_until_token_changes(monkeypatch):
+    """地图 token 不变就复用缓存; token 变了才重新下载整包地图."""
+    import core.apos.map_data as md
+
+    md.invalidate_shared_map()
+    calls = []
+    monkeypatch.setattr(
+        md, "fetch_map",
+        lambda ip, stream=None: calls.append(1) or {"v": len(calls)})
+    token = ["m1"]
+    monkeypatch.setattr(md, "_map_token", lambda st: tuple(token))
+
+    class St:
+        running = True
+
+    try:
+        a = md.fetch_map_isolated("1.2.3.4", stream=St(), ttl=0)
+        b = md.fetch_map_isolated("1.2.3.4", stream=St(), ttl=0)
+        assert a is b
+        assert len(calls) == 1          # ttl 已过期但 token 没变, 不重读
+        token[0] = "m2"
+        c = md.fetch_map_isolated("1.2.3.4", stream=St(), ttl=0)
+        assert c != a
+        assert len(calls) == 2          # token 变化才重读
+    finally:
+        md.invalidate_shared_map()

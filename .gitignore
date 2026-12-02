@@ -12,9 +12,10 @@ Test_cases/*/screenshots/
 # 调试图(执行时生成: 对比范围预览图等)
 Test_img/debug/
 
-# 打包产物(PyInstaller)
+# 打包产物(PyInstaller / Nuitka)
 build/
 dist/
+dist_nuitka/
 *.spec.bak
 
 # 日志: 构建/发版/OTA 彩排/任何临时日志, 一律不入库

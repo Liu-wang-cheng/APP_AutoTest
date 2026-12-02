@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (QGraphicsEllipseItem, QGraphicsItem,
                                QVBoxLayout, QWidget)
 
 from core.apos.map_data import fetch_map_isolated
+from core.apos.test_runtime import pick_shared_io
 from core.endurance import _acquire_lock, _release_lock
 from core.relocation import (NAV_RETRIES, NAV_TIMEOUT_S, POINT_COUNT,
                              POSE_TOL_M, plan_points, run_relocation_test)
@@ -257,16 +258,19 @@ class RelocWorker(QThread):
                     peer_paused = bool(self._peer.pause_param_stream())
                 except Exception:
                     peer_paused = False
-            shared = self._stream
-            use_stream = (shared if (shared is not None
-                                     and getattr(shared, "running", False))
-                          else None)
+            if self._peer is not None:
+                try:
+                    use_stream, use_mcu = self._peer.test_io(self._stream)
+                except Exception:
+                    use_stream, use_mcu = pick_shared_io(self._stream)
+            else:
+                use_stream, use_mcu = pick_shared_io(self._stream)
             result, base, _report = run_relocation_test(
                 self._ip, count=self._count, pose_tol=self._tol,
                 nav_timeout=self._nav_timeout, nav_retries=self._retries,
                 log_fn=self.log_line.emit, stop_event=self._stop,
                 on_state=self.state.emit, targets=self._targets,
-                tilt_boost_deg=self._tilt, stream=use_stream)
+                tilt_boost_deg=self._tilt, stream=use_stream, mcu=use_mcu)
             summary = ("通过 %s / 失败 %s / 跳过 %s，通过率 %.1f%%"
                        % (result.get("passed", 0), result.get("failed", 0),
                           result.get("skipped", 0),

@@ -74,6 +74,23 @@ def _app_side(app_dir, port, repo, branch, exe_name):
     os._exit(0)
 
 
+def _auto_test_pids():
+    """当前名为 AutoTest.exe 的进程(启动器与 _internal 子进程同名)。"""
+    try:
+        r = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq AutoTest.exe",
+             "/FO", "CSV", "/NH"],
+            capture_output=True, text=True, errors="replace")
+    except OSError:
+        return set()
+    pids = set()
+    for line in (r.stdout or "").splitlines():
+        parts = [p.strip('"') for p in line.split(",")]
+        if len(parts) >= 2 and parts[1].isdigit():
+            pids.add(int(parts[1]))
+    return pids
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="自动更新全链路彩排")
     ap.add_argument("--old-zip", required=True, help="旧版本分发包(如 v1.7 的 zip)")
@@ -95,9 +112,10 @@ def main(argv=None):
         if not os.path.isfile(p):
             print(f"[FAIL] 找不到 {p}")
             return 1
-    shutil.rmtree(args.work, ignore_errors=True)
-    app = os.path.join(args.work, "old_app")
-    os.makedirs(args.work)
+    work = os.path.abspath(args.work)
+    shutil.rmtree(work, ignore_errors=True)
+    app = os.path.join(work, "old_app")
+    os.makedirs(work)
     with zipfile.ZipFile(old_zip) as z:
         z.extractall(app)
     old_ver = open(os.path.join(app, "_internal", "VERSION"), encoding="utf-8").read().strip()
@@ -191,12 +209,13 @@ def main(argv=None):
                 "      download_prefix: ''\n" % (args.repo, args.branch, port))
 
     # ④ 让"旧版本程序"走完整流程(真实代码路径)
-    env = dict(os.environ, REH_PORT=str(port))
+    env = dict(os.environ, REH_PORT=str(port),
+               QT_QPA_PLATFORM="offscreen", PYTEST_CURRENT_TEST="1")
     print("④ 旧版本开始走更新流程…")
     rc = subprocess.call([sys.executable, os.path.abspath(__file__),
                           "--old-zip", old_zip, "--new-zip", new_zip,
                           "--exe-name", args.exe_name, "--repo", args.repo,
-                          "--branch", args.branch, "--work", args.work,
+                          "--branch", args.branch, "--work", work,
                           "--as-app", app], env=env, cwd=app)
     print(f"   [app] 退出码 {rc}(0=已把活交给替换脚本)")
 
@@ -229,25 +248,31 @@ def main(argv=None):
     check(os.path.isfile(os.path.join(app, args.exe_name + ".bak")), "exe 备份保留")
     check(not os.path.isdir(os.path.join(app, "_update_extracted")), "_update_extracted 已清理")
     check(not os.path.isfile(os.path.join(app, "_update_download.zip")), "下载包已清理")
-    # ⑥ 新版本能启动吗
+    # ⑥ 新版本能启动吗(启动器拉起 _internal 后立即退出, 用新增进程判活)
     exe = os.path.join(app, args.exe_name)
-    log = os.path.join(app, "reports", "log", "test.log")
+    log = os.path.join(app, "log", "test.log")
     before = os.path.getsize(log) if os.path.isfile(log) else 0
+    before_pids = _auto_test_pids()
     t0 = time.perf_counter()
-    p = subprocess.Popen([exe], cwd=app, env=dict(os.environ, QT_QPA_PLATFORM="offscreen"),
+    p = subprocess.Popen([exe], cwd=app,
+                         env=dict(os.environ, QT_QPA_PLATFORM="offscreen",
+                                  PYTEST_CURRENT_TEST="1"),
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     deadline = time.perf_counter() + 60
+    grew = False
     while time.perf_counter() < deadline:
         if os.path.isfile(log) and os.path.getsize(log) > before:
+            grew = True
             break
-        if p.poll() is not None:
+        if p.poll() is not None and not (_auto_test_pids() - before_pids):
             break
         time.sleep(0.05)
     dt = time.perf_counter() - t0
-    alive = p.poll() is None
-    subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
-    # 替换脚本启动的那个实例是独立进程, 按镜像名收掉
-    subprocess.run(["taskkill", "/F", "/IM", args.exe_name], capture_output=True)
+    new_pids = _auto_test_pids() - before_pids
+    alive = bool(new_pids) and grew
+    for pid in new_pids:
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
+                       capture_output=True)
     check(alive, f"升级后的 v{new_ver} 能启动并稳定运行(启动 {dt:.2f} 秒)")
 
     print("\n结论:", "自动更新全链路通过" if ok else "有 ★FAIL, 见上")

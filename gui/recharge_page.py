@@ -6,9 +6,10 @@
 """
 import math
 import os
+import time
 from collections import deque
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QUrl, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (QColor, QDesktopServices, QFont, QPainter,
                            QPalette, QPen, QPolygonF)
 from PySide6.QtWidgets import (QCheckBox, QHBoxLayout, QHeaderView, QLabel,
@@ -16,6 +17,7 @@ from PySide6.QtWidgets import (QCheckBox, QHBoxLayout, QHeaderView, QLabel,
                                QSplitter, QTableWidget, QTableWidgetItem,
                                QVBoxLayout, QWidget)
 
+from core.apos.status import CHARGING_STATUSES
 from core.driver import BASE_DIR, REPORT_SUBDIRS
 
 ANGLES = (0, 45, 90, 135, 180)
@@ -26,12 +28,74 @@ ROOM_W, ROOM_H = 5.0, 3.0              # m
 PASS_COLOR = QColor("#22c55e")
 FAIL_COLOR = QColor("#ef4444")
 WAIT_COLOR = QColor("#cbd5e1")
-RUN_COLOR = QColor("#2563eb")
+RUN_COLOR = QColor("#f59e0b")       # 测试中: 黄色(与 ORANGE 一致)
 ORANGE = QColor("#f59e0b")
 TXT = QColor("#1e293b")
 SUB = QColor("#64748b")
 #: 单点位回充超时(工具判定时限, 默认 180s); 报告与界面的结果都写这个值
 TIMEOUT_REASON = "回充超时"
+
+class BaseLightStatus:
+    """点位图/红外图共用的基站灯状态: 灰=未测试, 黄=测试中, 绿=充电."""
+
+    def __init__(self):
+        self.charging = False
+        self.testing = False
+
+    def set(self, charging=None, testing=None):
+        changed = False
+        if charging is not None and bool(charging) != self.charging:
+            self.charging = bool(charging)
+            changed = True
+        if testing is not None and bool(testing) != self.testing:
+            self.testing = bool(testing)
+            changed = True
+        return changed
+
+    def color(self):
+        if self.testing:
+            return ORANGE
+        return PASS_COLOR if self.charging else WAIT_COLOR
+
+#: 回充红外 8 路接收头的 data 是 **CDB 信号位图**, 不是信号强度。
+#: 位定义来自 AutopackDebugger 的 WPFCommonHelp.IrSignalDisplay 构造函数
+#: (2026-12-02 反编译确认): data = CDB 位或运算结果, 可同时有多个方向。
+IR_DIRECTION_BITS = (
+    (0x01, "中近"),
+    (0x02, "右中"),
+    (0x04, "左中"),
+    (0x08, "右"),
+    (0x10, "左"),
+    (0x20, "最近"),
+    (0x40, "集尘桶"),
+    (0x80, "远近"),
+)
+
+#: 8 路红外接收头: APOS 路径按 set_signals 参数顺序
+IR_DATA_PATHS = (
+    "/IrRecvLeft/Data",
+    "/IrRecvFrontLeft/Data",
+    "/IrRecvFrontRight/Data",
+    "/IrRecvRight/Data",
+    "/IrRecvBackLeft/Data",
+    "/IrRecvBackRight/Data",
+    "/IrRecvLeftTwo/Data",
+    "/IrRecvRightTwo/Data",
+)
+
+
+def decode_ir_direction(value):
+    """把 /IrRecv*/Data 的 8 位 CDB 位图翻译成 AP 的中文方向名。
+
+    例: 0x82 = 右中|远近 -> "右中·远近"; 0x00/None -> ""。
+    """
+    if value is None:
+        return ""
+    try:
+        mask = int(value) & 0xFF
+    except (TypeError, ValueError):
+        return ""
+    return "·".join(name for bit, name in IR_DIRECTION_BITS if mask & bit)
 
 
 def case_key(angle, dist, orient):
@@ -41,52 +105,65 @@ def case_key(angle, dist, orient):
 class RechargeMapView(QWidget):
     """3x5m 环境点位示意图(每点 3 个朝向, 实时着色)."""
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, base_light=None):
         super().__init__(parent)
+        self.base_light = base_light or BaseLightStatus()
         self._status = {}          # key -> None/True/False/"run"
         self._current = None
         self.setMinimumSize(420, 300)
 
+    def is_testing(self):
+        return (self._current is not None
+                or any(s == "run" for s in self._status.values()))
+
+    def _sync_testing(self):
+        self.base_light.set(testing=self.is_testing())
+
     def set_status(self, angle, dist, orient, status):
         self._status[case_key(angle, dist, orient)] = status
+        self._sync_testing()
         self.update()
 
     def set_current(self, angle, dist, orient):
         self._current = case_key(angle, dist, orient)
+        self._sync_testing()
         self.update()
 
     def clear(self):
         self._status = {}
         self._current = None
+        self._sync_testing()
         self.update()
 
-    def _point_xy(self, angle, dist, ox, oy, scale):
+    def _point_xy(self, angle, dist, ox, oy, scale, wall_inset=0.0):
         rad = math.radians(angle)
-        inward = 0.35 if angle in (0, 180) else 0.0
-        return QPointF(ox + 2.5 * scale + math.cos(rad) * dist * scale,
-                       oy + math.sin(rad) * dist * scale + inward * scale)
+        y = oy + math.sin(rad) * dist * scale
+        if angle in (0, 180):
+            # 0°/180° 本身和基站同一水平线, 只留出图标半径, 尽量贴墙
+            y += wall_inset
+        return QPointF(ox + 2.5 * scale + math.cos(rad) * dist * scale, y)
 
     def paintEvent(self, ev):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         w, h = self.width(), self.height()
 
-        top_pad = 40
-        bottom_pad = 10
-        scale = min((w - 80) / ROOM_W, (h - top_pad - bottom_pad) / ROOM_H)
+        top_pad = 30
+        bottom_pad = 6
+        # 尽量用满左右空间(用户 2026-12-02: 点位图还能再放大)
+        scale = min((w - 24) / ROOM_W, (h - top_pad - bottom_pad) / ROOM_H)
         scale = max(40.0, scale)
         room_w, room_h = ROOM_W * scale, ROOM_H * scale
-        ox = (w - room_w) / 2
+        # 房间靠右贴住信号图, 左侧余量放图例/汇总, 不再留一条大空白
+        ox = max(12.0, w - room_w - 14.0)
         # 宽高比受宽度限制时, 房间在卡片内垂直居中, 避免底部大片留白
         oy = top_pad + max(0.0, (h - top_pad - bottom_pad - room_h) / 2.0)
         dock = QPointF(ox + room_w / 2, oy)
 
-        # 白底卡片只包住点位图(不再铺满整行): 宽窗口下两侧不再出现大片空白
-        card_pad = 24
+        # 卡片铺满点位图面板, 避免和右侧信号图之间出现一条很宽的空白
         p.setPen(QPen(QColor("#e2e8f0"), 1))
         p.setBrush(QColor("#ffffff"))
-        p.drawRoundedRect(
-            QRectF(ox - card_pad, 0.5, room_w + 2 * card_pad, h - 1), 8, 8)
+        p.drawRoundedRect(QRectF(0.5, 0.5, w - 1, h - 1), 8, 8)
 
         # 房间与 5m 墙
         p.setPen(QPen(QColor("#cbd5e1"), 1.5))
@@ -102,22 +179,62 @@ class RechargeMapView(QWidget):
         p.drawText(QRectF(ox, oy - 28, room_w, 18),
                    Qt.AlignLeft | Qt.AlignVCenter, "5 m 墙（基站居中）")
 
-        # 图例: 通过/未通过/未测 放右上角(原来在底部, 占用了点位图高度)
+        # 图例/汇总: 房间右侧贴信号图后, 左侧余量用来放图例和统计
         fm = p.fontMetrics()
         items = (("通过", PASS_COLOR), ("未通过", FAIL_COLOR),
                  ("未测", WAIT_COLOR))
-        widths = [12 + fm.horizontalAdvance(txt) for txt, _ in items]
-        gap = 12
-        lx = ox + room_w - (sum(widths) + gap * (len(items) - 1))
-        ly = oy - 20
-        for (txt, col), iw in zip(items, widths):
-            p.setBrush(col)
-            p.setPen(Qt.NoPen)
-            p.drawEllipse(QPointF(lx + 4, ly), 4, 4)
+        tested = [s for s in self._status.values()
+                  if s is not None and s != "run"]
+        passed = sum(1 for s in tested if s is True)
+        failed = sum(1 for s in tested if s is False)
+        total = len(ANGLES) * len(DISTS) * len(ORIENTS)
+        if ox >= 80:
+            lx0, ly0 = 20, oy + 8
+            for i, (txt, col) in enumerate(items):
+                y = ly0 + i * 20
+                p.setBrush(col)
+                p.setPen(Qt.NoPen)
+                p.drawEllipse(QPointF(lx0, y), 4, 4)
+                p.setPen(SUB)
+                p.drawText(QRectF(lx0 + 10, y - 8, 64, 16),
+                           Qt.AlignLeft | Qt.AlignVCenter, txt)
+            sy = ly0 + len(items) * 20 + 8
             p.setPen(SUB)
-            p.drawText(QRectF(lx + 10, ly - 8, iw, 16),
-                       Qt.AlignLeft | Qt.AlignVCenter, txt)
-            lx += iw + gap
+            p.drawText(QRectF(lx0 - 4, sy, 80, 14),
+                       Qt.AlignLeft | Qt.AlignVCenter,
+                       "已测 %d/%d" % (len(tested), total))
+            p.setPen(PASS_COLOR)
+            p.drawText(QRectF(lx0 - 4, sy + 18, 80, 14),
+                       Qt.AlignLeft | Qt.AlignVCenter, "通过 %d" % passed)
+            p.setPen(FAIL_COLOR)
+            p.drawText(QRectF(lx0 - 4, sy + 36, 80, 14),
+                       Qt.AlignLeft | Qt.AlignVCenter, "未通过 %d" % failed)
+        else:
+            widths = [12 + fm.horizontalAdvance(txt) for txt, _ in items]
+            gap = 12
+            lx = ox + room_w - (sum(widths) + gap * (len(items) - 1))
+            ly = oy - 20
+            for (txt, col), iw in zip(items, widths):
+                p.setBrush(col)
+                p.setPen(Qt.NoPen)
+                p.drawEllipse(QPointF(lx + 4, ly), 4, 4)
+                p.setPen(SUB)
+                p.drawText(QRectF(lx + 10, ly - 8, iw, 16),
+                           Qt.AlignLeft | Qt.AlignVCenter, txt)
+                lx += iw + gap
+
+        # 点位图上的扫地机图标等比例放大(用户 2026-12-02)
+        r = max(9.5, min(18.0, scale * 0.088))
+        compact = scale < 130
+        wall_inset = r + 2
+
+        # 先画点位虚线; 基站随后绘制, 盖在虚线上方, 不被线挡住
+        for angle in ANGLES:
+            for dist in DISTS:
+                pos = self._point_xy(angle, dist, ox, oy, scale,
+                                     wall_inset=wall_inset)
+                p.setPen(QPen(QColor(148, 163, 184, 150), 1, Qt.DashLine))
+                p.drawLine(dock, pos)
 
         # 基站
         dw, dh = 64, 20
@@ -125,15 +242,16 @@ class RechargeMapView(QWidget):
         p.setBrush(QColor("#334155"))
         p.drawRoundedRect(QRectF(dock.x() - dw / 2, dock.y() - dh / 2,
                                  dw, dh), 5, 5)
-        p.setBrush(PASS_COLOR)
-        p.drawEllipse(QPointF(dock.x() - 22, dock.y()), 3, 3)
-        p.drawEllipse(QPointF(dock.x() + 22, dock.y()), 3, 3)
+        # 基站灯: 灰=未测试, 黄=测试中, 绿=充电; 白边让颜色在深色基站上更清楚
+        p.setPen(QPen(QColor("#ffffff"), 1))
+        p.setBrush(self.base_light.color())
+        p.drawEllipse(QPointF(dock.x() - 22, dock.y()), 4, 4)
+        p.drawEllipse(QPointF(dock.x() + 22, dock.y()), 4, 4)
         p.setPen(QColor("#ffffff"))
         p.drawText(QRectF(dock.x() - dw / 2, dock.y() - dh / 2, dw, dh),
                    Qt.AlignCenter, "基站")
 
-        r = max(7.0, min(13.0, scale * 0.065))
-        compact = scale < 130
+        # 点位图上的扫地机图标等比例放大(用户 2026-12-02)
         ref = QPointF(dock.x(), dock.y() + r + 14)
         self._robot(p, WAIT_COLOR, None, ref, math.pi / 2, r)
         p.setPen(SUB)
@@ -142,19 +260,25 @@ class RechargeMapView(QWidget):
 
         for angle in ANGLES:
             for dist in DISTS:
-                pos = self._point_xy(angle, dist, ox, oy, scale)
-                p.setPen(QPen(QColor(148, 163, 184, 150), 1, Qt.DashLine))
-                p.drawLine(dock, pos)
+                pos = self._point_xy(angle, dist, ox, oy, scale,
+                                     wall_inset=wall_inset)
                 statuses = [self._status.get(case_key(angle, dist, o))
                             for o, _ in ORIENTS]
                 tested = [s for s in statuses if s is not None]
                 agg = sum(1 for s in tested if s is True)
+                testing_pt = (
+                    any(self._current == case_key(angle, dist, o)
+                        for o, _ in ORIENTS)
+                    or any(s == "run" for s in statuses))
                 for i, (orient, delta) in enumerate(ORIENTS):
                     cx = pos.x() + (i - 1) * (r * 2 + 3)
-                    self._robot(p, self._color(statuses[i]),
-                                statuses[i], QPointF(cx, pos.y()),
-                                math.pi / 2 + math.radians(delta), r)
-                    if self._current == case_key(angle, dist, orient):
+                    is_current = self._current == case_key(angle, dist, orient)
+                    self._robot(
+                        p, ORANGE if is_current else self._color(statuses[i]),
+                        "run" if is_current else statuses[i],
+                        QPointF(cx, pos.y()),
+                        math.pi / 2 + math.radians(delta), r)
+                    if is_current:
                         p.setBrush(Qt.NoBrush)
                         p.setPen(QPen(RUN_COLOR, 1.5))
                         p.drawEllipse(QPointF(cx, pos.y()), r + 4, r + 4)
@@ -164,7 +288,10 @@ class RechargeMapView(QWidget):
                                    Qt.AlignHCenter, orient)
                 label = "%d° %.0fm" % (angle, dist)
                 ly = pos.y() + r + (3 if compact else 13)
-                if tested:
+                if testing_pt:
+                    color = ORANGE
+                    text = "%s · 测试中" % label
+                elif tested:
                     color = (PASS_COLOR if agg == len(tested) == 3
                              else FAIL_COLOR if agg == 0 else ORANGE)
                     text = "%s · %d/3" % (label, agg)
@@ -328,6 +455,410 @@ class SignalChart(QWidget):
         p.end()
 
 
+def draw_robot_icon(p, cx, cy, R, front_away=False):
+    """统一的扫地机俯视图标: 圆盘 + 前保险杠 + LDS 雷达 + 车头箭头."""
+    p.setPen(QPen(QColor("#cbd5e1"), 1.5))
+    p.setBrush(QColor("#ffffff"))
+    p.drawEllipse(QPointF(cx, cy), R - 5, R - 5)
+    p.save()
+    p.translate(cx, cy)
+    if front_away:
+        p.rotate(180)
+    br = max(10.0, R - 10)
+    p.setPen(QPen(QColor("#475569"), max(3.0, R * 0.075),
+                  Qt.SolidLine, Qt.RoundCap))
+    p.setBrush(Qt.NoBrush)
+    p.drawArc(QRectF(-br, -br, 2 * br, 2 * br), 30 * 16, 120 * 16)
+    # LDS 激光雷达在机体正中央
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor("#334155"))
+    p.drawEllipse(QPointF(0, 0), R * 0.20, R * 0.20)
+    p.setBrush(QColor("#94a3b8"))
+    p.drawEllipse(QPointF(0, 0), R * 0.10, R * 0.10)
+    p.setBrush(QColor("#334155"))
+    p.drawPolygon(QPolygonF([
+        QPointF(0, -R * 0.64), QPointF(-R * 0.16, -R * 0.36),
+        QPointF(R * 0.16, -R * 0.36)]))
+    p.restore()
+
+
+class RechargeIrView(QWidget):
+    """红外对桩信号示意图: 机器人前四/后二/侧二共 8 路接收头(实时).
+
+    前方从左到右: 左 / 左中 / 右中 / 右; 后方: 左后 / 右后;
+    另有左2/右2(第二组接收). 数据来自 /IrRecv*/Data。
+    """
+
+    title = "红外对桩信号"
+    #: 与 set_signals 参数顺序一致
+    #: APOS 全部 8 路 IrRecv* (机器人暂时收不到时为 0, 不代表没有)
+    NAMES = ("前左", "左中", "右中", "前右",
+             "后左", "后右", "左2", "右2")
+
+    def __init__(self, parent=None, base_light=None):
+        super().__init__(parent)
+        self.base_light = base_light or BaseLightStatus()
+        self.values = (None,) * 8
+        self.active_mask = 0          # 当前收到的 8 位 CDB 方向位图
+        self.front_away = False       # True = 车尾朝基站(后回充)
+        self._phase = 0.0
+        self._timer = QTimer(self)
+        self._timer.setInterval(120)
+        self._timer.timeout.connect(self._tick)
+        self.setMinimumSize(200, 180)
+
+    def set_signals(self, left=None, front_left=None, front_right=None,
+                    right=None, back_left=None, back_right=None,
+                    left_two=None, right_two=None):
+        self.values = tuple(None if v is None else float(v)
+                            for v in (left, front_left, front_right, right,
+                                      back_left, back_right,
+                                      left_two, right_two))
+        self._update_mask()
+        self._sync_timer()
+        self.update()
+
+    def _update_mask(self):
+        """前回充用前四路、后回充用后两路, 取并集作为 8 位方向灯。"""
+        def masks(idxs):
+            out = []
+            for i in idxs:
+                v = self.values[i]
+                if v is not None and v > 0:
+                    try:
+                        out.append(int(v) & 0xFF)
+                    except (TypeError, ValueError):
+                        pass
+            return out
+
+        front = masks(range(0, 4))
+        rear = masks((4, 5))
+        second = masks((6, 7))
+        if front and not rear:
+            self.front_away = False
+            self.active_mask = self._or(front)
+        elif rear and not front:
+            self.front_away = True
+            self.active_mask = self._or(rear)
+        elif front and rear:
+            # 过渡瞬间两边都收到: 选接收头更多的一侧; 一样则保持当前朝向
+            if len(front) > len(rear):
+                self.front_away = False
+                self.active_mask = self._or(front)
+            elif len(rear) > len(front):
+                self.front_away = True
+                self.active_mask = self._or(rear)
+            else:
+                self.active_mask = self._or(
+                    front if not self.front_away else rear)
+        elif second:
+            self.active_mask = self._or(second)
+        else:
+            self.active_mask = 0
+
+    @staticmethod
+    def _or(values):
+        out = 0
+        for v in values:
+            out |= int(v) & 0xFF
+        return out
+
+    def set_front_away(self, front_away):
+        """显式指定朝向: True=车尾朝基站(后回充), False=车头朝基站."""
+        self.front_away = bool(front_away)
+        self.update()
+
+    def clear(self):
+        self.values = (None,) * 8
+        self.active_mask = 0
+        self.front_away = False
+        self._timer.stop()
+        self.update()
+
+    def _sync_timer(self):
+        if self.active_mask:
+            if not self._timer.isActive():
+                self._timer.start()
+        else:
+            self._timer.stop()
+
+    def _tick(self):
+        self._phase = (self._phase + 3.0) % 100.0
+        self.update()
+
+    #: 只有 4 个是真正的方位灯: (位值, 名称, 角度, 颜色); 角度 0°=右, 90°=上
+    DIR_RING = (
+        (0x10, "左", 170, QColor("#2563eb")),
+        (0x04, "左中", 120, QColor("#2563eb")),
+        (0x02, "右中", 60, QColor("#f59e0b")),
+        (0x08, "右", 10, QColor("#f59e0b")),
+    )
+    #: 距离/功能信号不是方位, 放在扫地机旁边: (位值, 名称, 颜色)
+    STATUS = (
+        (0x01, "中近", QColor("#10b981")),
+        (0x20, "最近", QColor("#10b981")),
+        (0x80, "远近", QColor("#10b981")),
+        (0x40, "集尘桶", QColor("#8b5cf6")),
+    )
+    #: 基站→扫地机双通道 4 段色灯: 只表示非方位信号
+    #: (左/左中/右中/右 由扫地机上的 4 个方位灯表示)
+    BAR_BITS = (
+        (0x01, QColor("#10b981")),   # 中近
+        (0x20, QColor("#10b981")),   # 最近
+        (0x80, QColor("#10b981")),   # 远近
+        (0x40, QColor("#8b5cf6")),   # 集尘桶
+    )
+
+    def _channel_masks(self):
+        """双通道原始位图: 后回充取后左/后右, 前回充按左两路/右两路合并."""
+        def m(i):
+            v = self.values[i]
+            try:
+                return int(v) & 0xFF if v is not None and v > 0 else 0
+            except (TypeError, ValueError):
+                return 0
+
+        if self.front_away:
+            return m(4), m(5)
+        left = m(0) | m(1)
+        right = m(2) | m(3)
+        if left or right:
+            return left, right
+        return m(6), m(7)
+
+    def paintEvent(self, ev):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        w, h = self.width(), self.height()
+        p.setPen(QPen(QColor("#e2e8f0"), 1))
+        p.setBrush(QColor("#ffffff"))
+        p.drawRoundedRect(QRectF(0.5, 0.5, w - 1, h - 1), 8, 8)
+
+        f = QFont("Microsoft YaHei UI")
+        f.setPixelSize(11)
+        p.setFont(f)
+        p.setPen(TXT)
+        p.drawText(QRectF(12, 7, w - 24, 18),
+                   Qt.AlignLeft | Qt.AlignVCenter, self.title)
+
+        # 基站固定在上方; 机器人图标在下方, 后回充时自动转 180°
+        bx, by = w * 0.40, 38
+        cx = bx
+        # 扫地机图标再放大(用户 2026-12-02), 同时给右侧状态灯留空间
+        # 保持原有面板尺寸, 只把面板内的内容尽量放大
+        R = max(28.0, min(64.0, w * 0.18, (h - 64) * 0.36))
+        # 基站/扫地机整体下移, 避开标题"红外对桩信号"
+        cy = max(R + 60.0, h - R - 4.0)
+
+        # 基站→扫地机: 双通道 8 段色灯(替代原来的虚线)
+        left_mask, right_mask = self._channel_masks()
+        bar_top = by + 12
+        bar_bottom = cy - R + 1
+        span = max(12.0, bar_bottom - bar_top)
+        gap = 2.0
+        seg_h = max(2.0, (span - gap * (len(self.BAR_BITS) - 1))
+                    / float(len(self.BAR_BITS)))
+        # 两条灯道再往中间靠
+        for lane_x, mask in ((cx - 8, left_mask), (cx + 8, right_mask)):
+            p.setPen(QPen(QColor("#e2e8f0"), 1))
+            p.setBrush(QColor("#f8fafc"))
+            p.drawRoundedRect(QRectF(lane_x - 4, bar_top - 1,
+                                     8, span + 2), 3, 3)
+            y = bar_top
+            for bit, color in self.BAR_BITS:
+                on = bool(mask & bit)
+                p.setPen(Qt.NoPen)
+                p.setBrush(color if on else QColor("#e2e8f0"))
+                p.drawRoundedRect(QRectF(lane_x - 3, y, 6, seg_h), 1.5, 1.5)
+                y += seg_h + gap
+
+        # 基站
+        bw, bh = 72, 22
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#334155"))
+        p.drawRoundedRect(QRectF(bx - bw / 2, by - bh / 2, bw, bh), 5, 5)
+        p.setPen(QColor("#ffffff"))
+        p.drawText(QRectF(bx - bw / 2, by - bh / 2, bw, bh),
+                   Qt.AlignCenter, "基站")
+        # 基站灯与回充点位图一致: 灰=未测试, 黄=测试中, 绿=充电
+        p.setPen(QPen(QColor("#ffffff"), 1))
+        p.setBrush(self.base_light.color())
+        p.drawEllipse(QPointF(bx - 20, by), 4, 4)
+        p.drawEllipse(QPointF(bx + 20, by), 4, 4)
+
+        # 扫地机上方只画 4 个真正的方位灯: 左 / 左中 / 右中 / 右
+        ring = QRectF(cx - R, cy - R, 2 * R, 2 * R)
+        lf = QFont("Microsoft YaHei UI")
+        lf.setPixelSize(8)
+        p.setFont(lf)
+        # 先画 4 个方位文字的底色/文字, 再画灯弧 —— 灯弧显示在文字上方,
+        # 不会被文字的白色底盖住(用户 2026-12-02)
+        for bit, name, ang, color in self.DIR_RING:
+            on = bool(self.active_mask & bit)
+            rad = math.radians(ang)
+            lx = cx + (R + 13) * math.cos(rad)
+            ly = cy - (R + 13) * math.sin(rad)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(255, 255, 255, 225))
+            p.drawRoundedRect(QRectF(lx - 15, ly - 7, 30, 14), 4, 4)
+            p.setPen(color if on else SUB)
+            p.drawText(QRectF(lx - 24, ly - 6, 48, 12),
+                       Qt.AlignCenter, name)
+
+        for bit, _name, ang, color in self.DIR_RING:
+            on = bool(self.active_mask & bit)
+            if on:
+                glow = QColor(color)
+                glow.setAlpha(55)
+                p.setPen(QPen(glow, 9, Qt.SolidLine, Qt.FlatCap))
+                p.drawArc(ring, int((ang - 13) * 16), int(26 * 16))
+            p.setPen(QPen(color if on else QColor("#cbd5e1"),
+                          4 if on else 3, Qt.SolidLine, Qt.FlatCap))
+            p.drawArc(ring, int((ang - 13) * 16), int(26 * 16))
+
+        # 最近/中近/远近/集尘桶不是方位, 尽量靠右放
+        sx = max(w * 0.72, w - 66)
+        sy = cy - 42
+        for bit, name, color in self.STATUS:
+            on = bool(self.active_mask & bit)
+            if on:
+                glow = QColor(color)
+                glow.setAlpha(55)
+                p.setPen(Qt.NoPen)
+                p.setBrush(glow)
+                p.drawEllipse(QPointF(sx, sy), 6, 6)
+            p.setPen(QPen(color if on else QColor("#cbd5e1"), 1))
+            p.setBrush(color if on else QColor("#ffffff"))
+            p.drawEllipse(QPointF(sx, sy), 3.2, 3.2)
+            p.setPen(color if on else SUB)
+            p.drawText(QRectF(sx + 12, sy - 7, 72, 14),
+                       Qt.AlignLeft | Qt.AlignVCenter, name)
+            sy += 24
+
+        # 扫地机图标(与碰撞页共用): 后回充自动转 180°
+        draw_robot_icon(p, cx, cy, R, self.front_away)
+        p.end()
+
+
+class RechargeCollisionView(QWidget):
+    """碰撞触发示意图: 机器人前保险杠四个方位, 触发即亮红并计次."""
+
+    title = "碰撞触发信号"
+
+    #: (显示名, 状态索引, 弧线起始角)
+    SEGMENTS = (("左", 0, 135), ("左前", 2, 90),
+                ("右前", 3, 45), ("右", 1, 0))
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.states = (None, None, None, None)   # 左/右/左前/右前
+        self.counts = [0, 0, 0, 0]
+        self._last = ""
+        self._flash = [0.0, 0.0, 0.0, 0.0]
+        self._timer = QTimer(self)
+        self._timer.setInterval(100)
+        self._timer.timeout.connect(self._tick)
+        self.setMinimumSize(200, 140)
+
+    def set_signals(self, left=None, right=None,
+                    front_left=None, front_right=None):
+        new = (None if left is None else bool(left),
+               None if right is None else bool(right),
+               None if front_left is None else bool(front_left),
+               None if front_right is None else bool(front_right))
+        now = time.time()
+        for i, val in enumerate(new):
+            if val and not self.states[i]:
+                self.counts[i] += 1
+                self._flash[i] = now + 0.6
+                self._last = self.SEGMENTS[
+                    [s[1] for s in self.SEGMENTS].index(i)][0]
+        self.states = new
+        self._sync_timer()
+        self.update()
+
+    def clear(self):
+        self.states = (None, None, None, None)
+        self.counts = [0, 0, 0, 0]
+        self._last = ""
+        self._flash = [0.0, 0.0, 0.0, 0.0]
+        self._timer.stop()
+        self.update()
+
+    def _sync_timer(self):
+        if any(self.states) or any(t > time.time() for t in self._flash):
+            if not self._timer.isActive():
+                self._timer.start()
+        else:
+            self._timer.stop()
+
+    def _tick(self):
+        self._sync_timer()
+        self.update()
+
+    def paintEvent(self, ev):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        w, h = self.width(), self.height()
+        p.setPen(QPen(QColor("#e2e8f0"), 1))
+        p.setBrush(QColor("#ffffff"))
+        p.drawRoundedRect(QRectF(0.5, 0.5, w - 1, h - 1), 8, 8)
+
+        f = QFont("Microsoft YaHei UI")
+        f.setPixelSize(11)
+        p.setFont(f)
+        p.setPen(TXT)
+        p.drawText(QRectF(12, 7, w - 24, 18),
+                   Qt.AlignLeft | Qt.AlignVCenter, self.title)
+
+        red = QColor("#ef4444")
+        bright = QColor("#fca5a5")
+        wait = QColor("#cbd5e1")
+        cx, cy = w / 2, h * 0.56
+        R = max(30.0, min(52.0, w * 0.20, h * 0.26))
+        rect = QRectF(cx - R, cy - R, 2 * R, 2 * R)
+        now = time.time()
+
+        lf = QFont("Microsoft YaHei UI")
+        lf.setPixelSize(9)
+        p.setFont(lf)
+        for name, idx, start in self.SEGMENTS:
+            on = bool(self.states[idx])
+            flash = now < self._flash[idx]
+            p.setBrush(Qt.NoBrush)
+            # 四段之间留 2° 间隙 + 平头笔帽, 避免圆头在交界处叠在一起
+            p.setPen(QPen(bright if (on and flash) else red if on else wait,
+                          9 if on else 6, Qt.SolidLine, Qt.FlatCap))
+            p.drawArc(rect, int((start + 2) * 16), int(41 * 16))
+            mid = math.radians(start + 22.5)
+            lx = cx + (R + 15) * math.cos(mid)
+            ly = cy - (R + 15) * math.sin(mid)
+            p.setPen(red if on else SUB)
+            p.drawText(QRectF(lx - 18, ly - 7, 36, 14), Qt.AlignCenter, name)
+
+        # 机器人机体: 与红外信号图使用同一个图标
+        draw_robot_icon(p, cx, cy, R, False)
+
+        # 底部汇总
+        active = [name for name, idx, _s in self.SEGMENTS
+                  if self.states[idx]]
+        if active:
+            parts = ["%s(%d)" % (name, self.counts[idx])
+                     for name, idx, _s in self.SEGMENTS
+                     if self.states[idx]]
+            text = "触发：" + "  ".join(parts) + "  · 本轮 %d 次" % sum(
+                self.counts[idx] for _n, idx, _s in self.SEGMENTS)
+            p.setPen(red)
+        elif all(v is None for v in self.states):
+            text = "等待测试数据…"
+            p.setPen(SUB)
+        else:
+            text = "未检测到碰撞"
+            p.setPen(SUB)
+        p.drawText(QRectF(0, h - 18, w, 14), Qt.AlignHCenter, text)
+        p.end()
+
+
 class RechargePage(QWidget):
     """回充测试页(点位图 + 30 个用例 + 日志)。"""
 
@@ -337,8 +868,16 @@ class RechargePage(QWidget):
         super().__init__(parent)
         self.device = device
         self._rows = {}
+        self._live_last = None
         self._build_ui()
         self._fill_table()
+        # 红外实时监测: 复用设备页的 APOS 推送缓存(不能新建第二条 SDK 会话)。
+        # 只读缓存, 不发指令; 未连接时什么都不做。
+        self._live_timer = QTimer(self)
+        self._live_timer.setInterval(150)
+        self._live_timer.timeout.connect(self._poll_live_signals)
+        if device is not None:
+            self._live_timer.start()
 
     def _build_ui(self):
         root = QVBoxLayout(self)
@@ -395,20 +934,19 @@ class RechargePage(QWidget):
         hl = QHBoxLayout(top)
         hl.setContentsMargins(0, 0, 0, 0)
         hl.setSpacing(6)
-        self.map_view = RechargeMapView()
-        hl.addWidget(self.map_view, 3)
+        # 点位图/红外图共用同一个基站灯状态
+        self.base_light = BaseLightStatus()
+        self.map_view = RechargeMapView(base_light=self.base_light)
+        # 右侧信号图收窄, 把宽度让给点位图(用户 2026-12-02)
+        hl.addWidget(self.map_view, 5)
         sig_box = QWidget()
         sl = QVBoxLayout(sig_box)
         sl.setContentsMargins(0, 0, 0, 0)
         sl.setSpacing(6)
-        self.ir_chart = SignalChart(
-            "红外对桩信号", 255.0,
-            (QColor("#2563eb"), QColor("#f59e0b")))
-        self.colli_chart = SignalChart(
-            "碰撞触发信号", 1.0,
-            (QColor("#dc2626"), QColor("#7c3aed")))
-        sl.addWidget(self.ir_chart, 1)
-        sl.addWidget(self.colli_chart, 1)
+        self.ir_view = RechargeIrView(base_light=self.base_light)
+        self.colli_view = RechargeCollisionView()
+        sl.addWidget(self.ir_view, 1)
+        sl.addWidget(self.colli_view, 1)
         hl.addWidget(sig_box, 2)
         split.addWidget(top)
 
@@ -529,18 +1067,71 @@ class RechargePage(QWidget):
             item.setTextAlignment(Qt.AlignCenter)
             self.table.setItem(row, col, item)
 
-    def update_ir_signal(self, left, right):
-        """执行流程读到红外对桩信号时调用(左/右)。"""
-        self.ir_chart.add_sample(left, right)
+    def _poll_live_signals(self):
+        """从设备页的 APOS 推送缓存读 8 路红外, 实时刷新示意图.
 
-    def update_collision_signal(self, left, right):
-        """执行流程读到碰撞触发信号时调用(左/右, 0/1)。"""
-        self.colli_chart.add_sample(left, right)
+        /IrRecv*/Data 是 8 位 CDB 信号位图(不是强度), 位定义与 AP 的
+        「红外传感器方向」一致, 见 decode_ir_direction()。
+        """
+        device = getattr(self, "device", None)
+        if device is None or not getattr(device, "connected", False):
+            if self.base_light.set(charging=False,
+                                   testing=self.map_view.is_testing()):
+                self.map_view.update()
+                self.ir_view.update()
+            return
+        service = getattr(device, "_service", None)
+        if service is None:
+            return
+        try:
+            snapshot = service.latest()
+        except Exception:
+            return
+        ok = snapshot.get("ok", {}) if isinstance(snapshot, dict) else {}
+        status = ok.get("/CleanTask/CleanAppStatus")
+        if isinstance(status, dict):
+            status = status.get("CleanAppStatus")
+        charging = (str(status) in CHARGING_STATUSES if status
+                    else self.base_light.charging)
+        # 点位图和红外图共用同一个基站灯状态(灰/黄/绿)
+        if self.base_light.set(charging=charging,
+                               testing=self.map_view.is_testing()):
+            self.map_view.update()
+            self.ir_view.update()
+        vals = []
+        for path in IR_DATA_PATHS:
+            value = ok.get(path)
+            if value is None:
+                vals.append(None)
+                continue
+            try:
+                vals.append(int(str(value).strip()))
+            except (TypeError, ValueError):
+                vals.append(None)
+        if all(v is None for v in vals):
+            return
+        tup = tuple(vals)
+        if tup == self._live_last:
+            return
+        self._live_last = tup
+        self.update_ir_signals(*vals)
+
+    def update_ir_signals(self, left=None, front_left=None, front_right=None,
+                          right=None, back_left=None, back_right=None,
+                          left_two=None, right_two=None):
+        """执行流程读到 8 路 IrRecv* 时调用(0 表示暂时未收到, 仍显示)."""
+        self.ir_view.set_signals(left, front_left, front_right, right,
+                                 back_left, back_right, left_two, right_two)
+
+    def update_collision_signals(self, left=None, right=None,
+                                 front_left=None, front_right=None):
+        """执行流程读到碰撞触发信号时调用(左/右/左前/右前, 0/1)。"""
+        self.colli_view.set_signals(left, right, front_left, front_right)
 
     def clear_signals(self):
-        """每个点位开始时清空上一轮的信号曲线。"""
-        self.ir_chart.clear()
-        self.colli_chart.clear()
+        """每个点位开始时清空上一轮的信号显示与碰撞计数。"""
+        self.ir_view.clear()
+        self.colli_view.clear()
 
     def _append(self, text):
         self.log.appendPlainText(text)

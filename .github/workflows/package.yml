@@ -15,7 +15,7 @@ on:
 jobs:
   package:
     runs-on: windows-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       # ★ action 版本 = 跑在 **node24** 上的(2026-10-16 升级): checkout ≥v5、setup-python ≥v6、
       #   upload-artifact ≥v6 才是 node24; 旧版会被 runner 强制跑在 node24 并刷弃用警告。
@@ -30,12 +30,16 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
+          pip install nuitka pyinstaller
 
-      - name: 一键打包
-        # shell: cmd —— build.bat 是批处理, 用 cmd 跑才能正确传回退出码
-        # (它内部: pytest 不过 / 产物校验不过 / 打 zip 失败 都会 exit /b 1)
-        shell: cmd
-        run: build.bat
+      - name: 跑测试
+        run: python -m pytest -q --timeout=180
+
+      - name: "Nuitka 打包(启动器 + _internal → zip)"
+        run: python tools/build_nuitka.py --pack
+
+      - name: 打包冒烟(静态资源 + 离屏启动)
+        run: python tools/smoke_nuitka.py
 
       - name: 上传分发包(7 天后自动清理)
         uses: actions/upload-artifact@v7

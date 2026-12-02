@@ -525,23 +525,81 @@ def test_recharge_page_layout(qapp):
         p.map_view.resize(640, 380)
         p.map_view.set_status(90, 1.0, "前", True)
         p.map_view.set_status(0, 1.0, "左", False)
+        # 基站灯: 默认灰 -> 充电绿 -> 测试中黄; 点位图/红外图共用状态
+        assert p.ir_view.base_light is p.base_light
+        assert p.base_light.color().name() == "#cbd5e1"
+        p.base_light.set(charging=True)
+        assert p.base_light.color().name() == "#22c55e"
+        p.map_view.set_status(0, 1.0, "前", "run")
+        assert p.base_light.color().name() == "#f59e0b"
+        p.map_view.clear()
+        assert p.base_light.color().name() == "#22c55e"
+        p.base_light.set(charging=False)
+        assert p.base_light.color().name() == "#cbd5e1"
         assert not p.map_view.grab().isNull()
         # 点位图右侧: 红外对桩信号图 + 碰撞触发信号图(用户 2026-12-01)
-        assert p.ir_chart.title == "红外对桩信号"
-        assert p.colli_chart.title == "碰撞触发信号"
-        p.update_ir_signal(132, 130)
-        p.update_ir_signal(134, 131)
-        p.update_collision_signal(0, 0)
-        p.update_collision_signal(1, 0)
-        assert not p.ir_chart.grab().isNull()
-        assert not p.colli_chart.grab().isNull()
+        assert p.ir_view.title == "红外对桩信号"
+        assert p.colli_view.title == "碰撞触发信号"
+        p.update_ir_signals(0, 0, 0, 0, 132, 130, 0, 0)  # 后回充: 背对基站
+        assert p.ir_view.front_away is True
+        # 0x84=左中|远近, 0x82=右中|远近 (CDB 位定义与 AP 一致)
+        from gui.recharge_page import decode_ir_direction
+        assert decode_ir_direction(0x82) == "右中·远近"
+        assert decode_ir_direction(0x9E) == "右中·左中·右·左·远近"
+        assert p.ir_view.active_mask == 0x86
+        p.update_collision_signals(1, 0, 0, 1)
+        assert not p.ir_view.grab().isNull()
+        assert not p.colli_view.grab().isNull()
+        assert p.colli_view.counts[0] == 1
+        assert p.colli_view.counts[3] == 1
+        p.update_ir_signals(0, 134, 0, 0, 0, 0, 0, 0)  # 前红外: 车头朝基站
+        assert p.ir_view.front_away is False
+        assert p.ir_view.active_mask == 0x86
         p.clear_signals()
-        assert len(p.ir_chart.samples) == 0
-        assert len(p.colli_chart.samples) == 0
+        assert all(v is None for v in p.ir_view.values)
+        assert p.ir_view.active_mask == 0
+        assert sum(p.colli_view.counts) == 0
         from core.driver import REPORT_SUBDIRS
         assert REPORT_SUBDIRS["recharge"] == "回充测试报告"
     finally:
         p.close()
+
+
+def test_recharge_page_live_ir_from_service(qapp):
+    """回充页从设备页 APOS 推送缓存实时刷新 8 路红外(用户 2026-12-02)."""
+    from gui.recharge_page import RechargePage
+
+    class FakeService:
+        def latest(self):
+            return {"ok": {
+                "/IrRecvBackLeft/Data": 0x82,   # 右中 | 远近
+                "/IrRecvBackRight/Data": 0x84,  # 左中 | 远近
+            }}
+
+    class FakeDevice:
+        connected = True
+        _service = FakeService()
+
+    p = RechargePage(device=FakeDevice())
+    try:
+        p._poll_live_signals()
+        assert p.ir_view.values[4] == 130
+        assert p.ir_view.values[5] == 132
+        assert p.ir_view.front_away is True
+        assert p.ir_view.active_mask == 0x86
+        # 推送值不变时不重复刷新(避免 150ms 定时器反复重绘)
+        assert p._live_last == (None, None, None, None, 130, 132, None, None)
+    finally:
+        p._live_timer.stop()
+        p.close()
+
+
+def test_recharge_ir_paths_are_subscribed():
+    """8 路红外都要进推送订阅; BackLeft 不在参数表但后回充只有它能收到."""
+    from core.apos.catalog import RECHARGE_IR_PATHS, all_monitor_paths
+    paths = set(all_monitor_paths())
+    assert set(RECHARGE_IR_PATHS) <= paths
+    assert "/IrRecvBackLeft/Data" in paths
 
 
 def test_test_pages_are_mutually_exclusive(qapp, monkeypatch, tmp_path):

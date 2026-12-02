@@ -14,7 +14,8 @@
 """
 import time
 
-from core.apos.map_data import active_map_id, maps_info_path
+from core.apos.map_data import (active_map_id, invalidate_shared_map,
+                                maps_info_path)
 from core.relocation import (_load_map, _save_current_map, _stop_clean_idle,
                              _wait_idle)
 
@@ -47,6 +48,7 @@ def ensure_map_saved(st, mcu, mapid, log, last_ts=None):
         st, mcu, mapid, time.time() if last_ts is None else last_ts, log)
     path = saved_map_path(st, mapid)
     if path:
+        invalidate_shared_map()
         log("[地图] 保存完成: %s" % path)
         return path
     log("[地图] 保存后 maps_info 仍没有地图 %s(保存包 %s)" % (mapid, save_path))
@@ -72,6 +74,7 @@ def restore_test_map(st, svc, mapid, bkmap, log, stopped=None, timeout=20.0):
     if not _load_map(st, path, mapid, log):
         log("[地图] 加载测试图失败: %s" % path)
         return False
+    invalidate_shared_map()
     _wait_idle(st, 10.0, stopped)
     return True
 

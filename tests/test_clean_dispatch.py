@@ -122,8 +122,9 @@ def fast_sleep(monkeypatch):
 
 @pytest.fixture
 def fakes(monkeypatch, fast_sleep):
-    monkeypatch.setattr(loop_clean, "McuStream", FakeMcu)
-    monkeypatch.setattr(endurance, "McuStream", FakeMcu)
+    # 引擎统一经 core.apos.test_runtime.open_test_io 建 7809 流
+    import core.apos.test_runtime as test_runtime
+    monkeypatch.setattr(test_runtime, "McuStream", FakeMcu)
 
 
 def _run_loop(tmp_path, combo):

@@ -4,7 +4,6 @@
 两个 workflow 的分工:
   · `package.yml`(方案 A) —— 只证明"这个提交能出包", 传 artifact, **不发布**;
   · `release.yml`(方案 B) —— 全自动 CD, 传 GitHub Release + 更新 version.json + 打 tag。
-
 这条测试把三件"写错了会在 CI 上以奇怪方式失败"的事钉住(都实际踩过):
   ① CD 里若让 release.py 自己查 CI 闸门 → 它查的是**自己这一轮**(in_progress) → 自我卡死;
      必须用 `--no-ci-check`, 由同 job 里 build.bat 的 pytest 兜住;
@@ -47,7 +46,8 @@ def test_package_workflow_never_publishes():
     _data, text = _load("package.yml")
     assert "release.py --version" not in text, "方案 A 不该发布任何东西"
     assert "upload-artifact" in text, "方案 A 要把 zip 传成 artifact 供下载"
-    assert "build.bat" in text, "方案 A 就是跑 build.bat"
+    assert "build_nuitka.py --pack" in text, "方案 A 跑 Nuitka 打包"
+    assert "smoke_nuitka.py" in text, "打包后要冒烟验证产物能启动"
 
 
 def test_release_workflow_avoids_the_three_known_traps():
@@ -56,7 +56,10 @@ def test_release_workflow_avoids_the_three_known_traps():
 
     # 坑①: 不能用 release.py 自己的 CI 闸门(会查到自己 → 卡死)
     assert "--no-ci-check" in text, "CD 里必须跳过 release.py 的 CI 自查(否则自我卡死)"
-    assert "build.bat" in text, "测试要由同 job 的 build.bat 兜住(它内部跑 pytest)"
+    assert "python -m pytest -q --timeout=180" in text, \
+        "CD 里要先跑 pytest(Nuitka 打包前兜住测试)"
+    assert "build_nuitka.py --pack" in text, "发版包用 Nuitka 构建"
+    assert "smoke_nuitka.py" in text, "发版前要冒烟验证 Nuitka 产物"
     # 坑②: 必须显式基于 master(发版要更新 version.json 并推 master)
     assert "ref: master" in text, "必须基于 master 发版"
     # 坑③: CI 里没有 git 身份
