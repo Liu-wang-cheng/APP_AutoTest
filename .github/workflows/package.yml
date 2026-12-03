@@ -25,13 +25,39 @@ jobs:
           python-version: '3.13'
           cache: pip
 
+      # 缓存键带工具链指纹,详见 release.yml 同名步骤的说明。
+      - name: 计算 MSVC/SDK 工具链指纹(缓存键用)
+        id: tc
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = ""
+          if (Test-Path $vswhere) {
+            $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          }
+          $cl = $null
+          if ($vs) {
+            $cl = Get-ChildItem -Path "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\cl.exe" -ErrorAction SilentlyContinue |
+                  Sort-Object FullName | Select-Object -Last 1
+          }
+          $sdk = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\Include\10.0.*" -Directory -ErrorAction SilentlyContinue |
+                 Sort-Object Name | Select-Object -Last 1
+          $parts = @($env:ImageOS, $env:ImageVersion, $sdk.Name)
+          if ($cl) { $parts += @($cl.Length, $cl.LastWriteTimeUtc.Ticks) }
+          $raw = $parts -join "|"
+          $sha = [System.Security.Cryptography.SHA256]::Create()
+          $fp = -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($raw)) | ForEach-Object { $_.ToString("x2") })
+          $fp = $fp.Substring(0, 16)
+          "fp=$fp" >> $env:GITHUB_OUTPUT
+          Write-Host "toolchain fingerprint: $raw -> $fp"
+
       - name: Nuitka 编译缓存(clcache)
         uses: actions/cache@v4
         with:
           path: C:\Users\runneradmin\AppData\Local\Nuitka\Nuitka\Cache
-          key: nuitka-${{ runner.os }}-${{ github.sha }}
+          key: nuitka-${{ runner.os }}-${{ steps.tc.outputs.fp }}-${{ github.sha }}
           restore-keys: |
-            nuitka-${{ runner.os }}-
+            nuitka-${{ runner.os }}-${{ steps.tc.outputs.fp }}-
 
       - name: 安装依赖
         run: |

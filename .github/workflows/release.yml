@@ -61,13 +61,45 @@ jobs:
           python-version: '3.13'
           cache: pip
 
+      # ★ 缓存键必须带**工具链指纹**(2026-12-03 v2.0.56 实测教训):
+      #   hosted runner 镜像会在两轮之间更新(该次 dry-run 是 20261123 镜像,
+      #   正式发版落到 20261129 镜像)。clcache 的键含 cl.exe 的 mtime/size,
+      #   镜像一变 MSVC 工具链就变 → 恢复出来的缓存 100% miss(1271 个全重编,
+      #   46 分钟);而且 key 里只有 sha 时,正式 run 因 dry-run 已占住同 key,
+      #   新工具链的好缓存反而存不下来。把 ImageVersion/SDK/cl.exe 指纹放进
+      #   key,镜像更新自动换一套缓存,同镜像跨提交仍能命中。
+      - name: 计算 MSVC/SDK 工具链指纹(缓存键用)
+        id: tc
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = ""
+          if (Test-Path $vswhere) {
+            $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          }
+          $cl = $null
+          if ($vs) {
+            $cl = Get-ChildItem -Path "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\cl.exe" -ErrorAction SilentlyContinue |
+                  Sort-Object FullName | Select-Object -Last 1
+          }
+          $sdk = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\Include\10.0.*" -Directory -ErrorAction SilentlyContinue |
+                 Sort-Object Name | Select-Object -Last 1
+          $parts = @($env:ImageOS, $env:ImageVersion, $sdk.Name)
+          if ($cl) { $parts += @($cl.Length, $cl.LastWriteTimeUtc.Ticks) }
+          $raw = $parts -join "|"
+          $sha = [System.Security.Cryptography.SHA256]::Create()
+          $fp = -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($raw)) | ForEach-Object { $_.ToString("x2") })
+          $fp = $fp.Substring(0, 16)
+          "fp=$fp" >> $env:GITHUB_OUTPUT
+          Write-Host "toolchain fingerprint: $raw -> $fp"
+
       - name: Nuitka 编译缓存(clcache)
         uses: actions/cache@v4
         with:
           path: C:\Users\runneradmin\AppData\Local\Nuitka\Nuitka\Cache
-          key: nuitka-${{ runner.os }}-${{ github.sha }}
+          key: nuitka-${{ runner.os }}-${{ steps.tc.outputs.fp }}-${{ github.sha }}
           restore-keys: |
-            nuitka-${{ runner.os }}-
+            nuitka-${{ runner.os }}-${{ steps.tc.outputs.fp }}-
 
       - name: 安装依赖
         run: |
