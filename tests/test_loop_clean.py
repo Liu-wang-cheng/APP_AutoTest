@@ -167,6 +167,39 @@ def test_start_accept_statuses_include_wash_and_base_station():
     assert "work_status_collect_dust" in START_ACCEPT_STATUSES
 
 
+def test_should_finish_round_respects_exec_mode():
+    """按电量: 到站即结束; 按任务: 低电中途回充不算结束。"""
+    from core.loop_clean import should_finish_round
+    assert should_finish_round("battery", "work_status_charging", 20, 20, True)
+    assert not should_finish_round("task", "work_status_charging", 20, 20, True)
+    # 任务模式正常完成(电量高于回充阈值)才算结束
+    assert should_finish_round("task", "work_status_charging", 60, 20, True)
+    assert not should_finish_round("task", "work_status_total_clean", 60, 20,
+                                   True)
+    # 回充失败停在待机/休眠: 两种模式都结束本轮, 继续下一个任务
+    assert should_finish_round("task", "work_status_idle", 20, 20, True)
+    assert should_finish_round("task", "work_status_dormant", 10, 20, True)
+
+
+def test_status_confirmed_requires_10_seconds():
+    from core.loop_clean import status_confirmed
+    assert not status_confirmed("work_status_charging", 100.0, 105.0)
+    assert status_confirmed("work_status_charging", 100.0, 111.0)
+    assert status_confirmed("work_status_dry_mop", 100.0, 110.0)
+    assert status_confirmed("work_status_idle", 100.0, 101.0)
+    assert not status_confirmed("work_status_charging", None, 111.0)
+
+
+def test_start_after_failed_charge():
+    from core.loop_clean import start_after_failed_charge
+    assert start_after_failed_charge("work_status_idle", 25, 30, 20)
+    assert start_after_failed_charge("work_status_dormant", 25, 30, 20)
+    # 低于回充阈值: 属于低电回充失败, 走「重试2次后结束」, 不直接开下一轮
+    assert not start_after_failed_charge("work_status_idle", 10, 30, 20)
+    assert not start_after_failed_charge("work_status_idle", 50, 30, 20)
+    assert not start_after_failed_charge("work_status_charging", 25, 30, 20)
+
+
 def test_parse_clean_area_line():
     from core.loop_clean import parse_clean_area_line
     state = {}

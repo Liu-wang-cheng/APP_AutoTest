@@ -29,3 +29,22 @@ class GuiLogHandler(logging.Handler):
 
     def close_bridge(self):
         self._alive = False
+
+
+def detach_gui_handlers(logger_name="vacuum_test"):
+    """摘掉所有 GUI 日志桥(不只当前窗口那一个)。
+
+    更新退出前调用: 只要还有一个桥挂在 logger 上, 后续 Qt 警告经 crashlog
+    再 emit 到已销毁的 QObject 就会 access violation(用户 2026-12-03)。
+    """
+    logger = logging.getLogger(logger_name)
+    removed = 0
+    for handler in list(logger.handlers):
+        if isinstance(handler, GuiLogHandler):
+            try:
+                handler.close_bridge()
+                logger.removeHandler(handler)
+                removed += 1
+            except Exception:
+                pass
+    return removed

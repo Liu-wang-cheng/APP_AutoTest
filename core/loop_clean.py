@@ -56,6 +56,56 @@ def round_done(status):
     return status in ROUND_DONE_STATUSES
 
 
+#: 执行方式: battery=按电量(到站即结束本轮); task=按清扫任务(完整任务才结束)
+EXEC_MODES = {"battery": "按电量执行", "task": "按清扫任务执行"}
+
+
+#: 需要持续确认的状态: 刚进入充电/烘干可能是瞬时抖动, 持续 10 秒才算进入
+CONFIRM_STATUSES = frozenset({
+    "work_status_charging", "work_status_full_charging",
+    "work_status_dry_mop",
+})
+CONFIRM_SECONDS = 10.0
+
+
+def status_confirmed(status, status_since, now, seconds=CONFIRM_SECONDS):
+    """充电/烘干状态持续超过 seconds 才认为真正进入。"""
+    if status not in CONFIRM_STATUSES:
+        return True
+    if not status_since:
+        return False
+    return now - status_since >= float(seconds)
+
+
+def should_finish_round(exec_mode, status, battery, recharge_battery,
+                        low_batt_return):
+    """本轮是否结束。
+
+    按电量: 只要有充电/烘干/待机等结束状态就结束。
+    按任务: 低电中途回充不算结束, 要等充电后继续; 但回充失败进入待机/
+    休眠说明回不去了, 本轮直接结束并开始下一个任务。
+    """
+    if not round_done(status):
+        return False
+    if status in ("work_status_idle", "work_status_dormant"):
+        return True
+    if (exec_mode == "task" and low_batt_return
+            and status in CHARGING_STATUSES
+            and 0 <= battery <= int(recharge_battery) + 2):
+        return False
+    return True
+
+
+def start_after_failed_charge(status, battery, clean_battery,
+                             recharge_battery):
+    """回充失败停在待机/休眠, 且电量仍高于回充阈值时继续下一个任务。
+
+    电量低于回充阈值属于低电回充失败, 由调用方按「重试 2 次后结束」处理。
+    """
+    return (status in ("work_status_idle", "work_status_dormant")
+            and int(recharge_battery) <= battery < int(clean_battery))
+
+
 def should_return_charge(battery, recharge_battery):
     return 0 <= battery < recharge_battery
 
@@ -265,12 +315,17 @@ def parse_clean_area_line(line, state):
 def run_loop_clean(ip, combos, clean_battery=30, recharge_battery=20,
                    max_rounds=0, sample_interval=15.0,
                    out_dir=None, log_fn=None, stop_event=None,
-                   on_state=None, stream=None, mcu=None):
+                   on_state=None, stream=None, mcu=None,
+                   exec_mode="battery"):
     """执行循环清扫，返回结果 dict。
 
+    exec_mode: battery=按电量执行; task=按清扫任务执行(低电回充后续扫)。
     stop_event: threading.Event；GUI 点停止时置位，正常收尾。
     on_state: callable(dict)，约每秒回调一次实时状态。
     """
+    exec_mode = str(exec_mode or "battery")
+    if exec_mode not in EXEC_MODES:
+        exec_mode = "battery"
     combos = [tuple(c) for c in (combos or []) if c]
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     base = (_abs_out_dir(out_dir) if out_dir else
@@ -295,6 +350,7 @@ def run_loop_clean(ip, combos, clean_battery=30, recharge_battery=20,
 
     result = {"kind": "loop", "ip": ip, "clean_battery": clean_battery,
               "recharge_battery": recharge_battery, "max_rounds": max_rounds,
+              "exec_mode": exec_mode,
               "combos": combos, "rounds": [], "errors": [], "events": [],
               "completed": False, "start_time": _now(), "end_reason": ""}
 
@@ -319,8 +375,13 @@ def run_loop_clean(ip, combos, clean_battery=30, recharge_battery=20,
     last_retry = 0.0
     last_charge_try = 0.0
     last_wait_note = 0.0
+    last_wash_note = 0.0
+    last_resume_note = 0.0
+    last_charge_fail_note = 0.0
+    low_charge_retries = 0
     last_status_log = 0.0
     last_status = ""
+    status_since = time.time()
     location_ok = False      # 本轮是否收到「定位成功，继续清扫」事件
     zone_used = set()        # 本次是否下发过临时划区(结束时清掉)
 
@@ -572,6 +633,7 @@ def run_loop_clean(ip, combos, clean_battery=30, recharge_battery=20,
                 except Exception:
                     pass
             if status != last_status:
+                status_since = now
                 kind = None
                 if cleaning and last_status not in CLEAN_STATUSES:
                     kind = "开始清扫"
@@ -641,12 +703,21 @@ def run_loop_clean(ip, combos, clean_battery=30, recharge_battery=20,
                                             + (now - current["last_ts"]))
                 current["last_ts"] = now
                 if should_return_charge(battery, recharge_battery):
+                    current["low_batt_return"] = True
                     if not current.get("return_sent"):
                         current["return_sent"] = True
-                        _log("[回充] 电量 %s < 回充电量 %s%%，发送回充"
-                             % (_pct_text(battery), recharge_battery))
-                        svc.stop_clean()
-                        svc.start_find_charger()
+                        if exec_mode == "task":
+                            # 按任务执行: 低电只回充, 不结束当前任务;
+                            # 充到清扫电量后继续同一轮清扫。
+                            _log("[回充] 电量 %s < 回充电量 %s%%，回充后继续"
+                                 "当前清扫任务" % (_pct_text(battery),
+                                                 recharge_battery))
+                            svc.start_find_charger()
+                        else:
+                            _log("[回充] 电量 %s < 回充电量 %s%%，发送回充"
+                                 % (_pct_text(battery), recharge_battery))
+                            svc.stop_clean()
+                            svc.start_find_charger()
                 time.sleep(0.5)
                 continue
 
@@ -672,13 +743,57 @@ def run_loop_clean(ip, combos, clean_battery=30, recharge_battery=20,
                             current["last_ts"] = time.time()
                     time.sleep(1)
                     continue
+                if (exec_mode == "task" and current.get("low_batt_return")
+                        and not cleaning):
+                    if status in ("work_status_back_charge",
+                                  "work_status_go_charge"):
+                        if now - last_resume_note >= 60:
+                            last_resume_note = now
+                            _log("[回充] 低电回充中，到站充电后继续当前任务")
+                        current["last_ts"] = now
+                        time.sleep(2)
+                        continue
+                    if (status in CHARGING_STATUSES
+                            and status_confirmed(status, status_since, now)):
+                        if 0 <= battery < clean_battery:
+                            if now - last_resume_note >= 60:
+                                last_resume_note = now
+                                _log("[回充] 已到站，等待充到清扫电量 %d%%"
+                                     "（当前 %s）"
+                                     % (clean_battery, _pct_text(battery)))
+                            current["last_ts"] = now
+                            time.sleep(2)
+                            continue
+                        _log("[回充] 电量 %s 已满足，继续当前清扫任务"
+                             % _pct_text(battery))
+                        if try_continue():
+                            current.update(low_batt_return=False,
+                                           return_sent=False,
+                                           settings_sent=False)
+                            current["last_ts"] = time.time()
+                            continue
+                        _log("[回充] 继续清扫未生效，重新下发当前组合")
+                        if start_round(current["combo"]):
+                            current.update(low_batt_return=False,
+                                           return_sent=False,
+                                           settings_sent=False)
+                            current["last_ts"] = time.time()
+                            continue
+                    time.sleep(2)
+                    continue
                 if is_wash_wait(mode, status):
-                    _log("[回洗] 等待机器人自动继续清扫（%s）"
-                         % _status_label(status))
+                    # 回洗可能持续几分钟, 不能每 2 秒刷一条; 首次 + 每 60 秒
+                    if now - last_wash_note >= 60:
+                        last_wash_note = now
+                        _log("[回洗] 等待机器人自动继续清扫（%s）"
+                             % _status_label(status))
                     current["last_ts"] = now
                     time.sleep(2)
                     continue
-                if round_done(status):
+                if (should_finish_round(exec_mode, status, battery,
+                                        recharge_battery,
+                                        current.get("low_batt_return"))
+                        and status_confirmed(status, status_since, now)):
                     # 点扫拖会先洗拖布/回站，未真正清扫过之前不能算一轮完成
                     if not current.get("cleaned_once"):
                         if now - current["start_ts"] < 180:
@@ -753,7 +868,33 @@ def run_loop_clean(ip, combos, clean_battery=30, recharge_battery=20,
                 time.sleep(1)
                 continue
 
-            if battery >= 0 and battery < recharge_battery:
+            force_next = start_after_failed_charge(
+                status, battery, clean_battery, recharge_battery)
+            if force_next and now - last_charge_fail_note > 60:
+                last_charge_fail_note = now
+                _log("[启动] 回充失败停在%s，继续下一个任务（电量 %s）"
+                     % (_status_label(status), _pct_text(battery)))
+            # 低电回充失败停在待机/休眠: 最多重试 2 次, 仍失败结束后续测试
+            if (status in ("work_status_idle", "work_status_dormant")
+                    and 0 <= battery < recharge_battery):
+                if low_charge_retries >= 2:
+                    result["end_reason"] = "低电回充失败（重试 2 次）"
+                    _log("[回充] 低电回充连续失败 %d 次，结束后续测试"
+                         % low_charge_retries)
+                    break
+                if now - last_charge_try > 30:
+                    low_charge_retries += 1
+                    last_charge_try = now
+                    _log("[回充] 回充失败停在%s，重试第 %d/2 次"
+                         % (_status_label(status), low_charge_retries))
+                    svc.start_find_charger()
+                time.sleep(2)
+                continue
+            if low_charge_retries and (status in CHARGING_STATUSES
+                                       or battery >= clean_battery):
+                low_charge_retries = 0
+            if (not force_next and battery >= 0
+                    and battery < recharge_battery):
                 if ("charging" not in status and status not in (
                         "work_status_back_charge", "work_status_go_charge")):
                     if now - last_charge_try > 60:
@@ -768,7 +909,9 @@ def run_loop_clean(ip, combos, clean_battery=30, recharge_battery=20,
             if combo is None:
                 result["end_reason"] = "没有可用的清扫组合"
                 break
-            if not ready_to_start(battery, status, clean_battery):
+            if not force_next and (
+                    not ready_to_start(battery, status, clean_battery)
+                    or not status_confirmed(status, status_since, now)):
                 time.sleep(1)
                 continue
             # 开始新的一轮
@@ -777,6 +920,7 @@ def run_loop_clean(ip, combos, clean_battery=30, recharge_battery=20,
                        "start_ts": time.time(), "start_time": _now(),
                        "last_ts": time.time(), "start_battery": battery,
                        "clean_seconds": 0.0, "return_sent": False,
+                       "low_batt_return": False,
                        "cleaned_once": False, "settings_sent": False}
             _log("[轮次 %d] 开始：电量 %s，组合 %s 吸力%s 水量%s"
                  % (current["no"], _pct_text(battery), combo[0], combo[1],

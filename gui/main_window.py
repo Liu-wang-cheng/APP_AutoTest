@@ -358,16 +358,26 @@ class MainWindow(CaseFileMixin, QMainWindow):
     def _detach_log_handler(self, *_):
         """关窗/销毁时摘掉日志→界面信号, 后台日志不再打到已销毁的窗口。"""
         self._log_view_alive = False
+        # ★ 扫描摘除所有 GUI 桥: 只摘 self._log_handler 时, 若存在重复/残留
+        #   桥, 更新退出期间仍会 emit 到已销毁窗口 → access violation。
+        try:
+            from gui.log_bridge import detach_gui_handlers
+            detach_gui_handlers()
+        except Exception:
+            pass
         handler = getattr(self, "_log_handler", None)
+        self._log_handler = None
         if handler is None:
             return
+        try:
+            handler.close_bridge()
+        except Exception:
+            pass
         import logging
-        handler.close_bridge()
         try:
             logging.getLogger("vacuum_test").removeHandler(handler)
         except Exception:
             pass
-        self._log_handler = None
 
     def _build_toolbar(self):
         bar = QWidget()

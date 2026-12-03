@@ -116,18 +116,22 @@ def build_launcher():
     _rm(LAUNCHER_DIST)
     _rm(LAUNCHER_WORK)
     _rm(LAUNCHER_SPEC)
-    os.makedirs(LAUNCHER_SPEC, exist_ok=True)
-    args = [
-        PY, "-m", "PyInstaller", "--onefile", "--noconsole",
-        "--clean", "--noconfirm", "--name", "AutoTest",
-        "--distpath", LAUNCHER_DIST,
-        "--workpath", LAUNCHER_WORK,
-        "--specpath", LAUNCHER_SPEC,
-    ]
+    os.makedirs(LAUNCHER_DIST, exist_ok=True)
     icon = os.path.join(ROOT, "gui", "assets", "app_icon.ico")
+    # 启动器也用 Nuitka onefile: PyInstaller onefile 在旧版更新 bat 继承
+    # `_PYI_APPLICATION_HOME_DIR` 时会启动失败(用户 2026-12-03)。
+    args = [
+        PY, "-m", "nuitka",
+        "--onefile",
+        "--windows-disable-console",
+        "--assume-yes-for-downloads",
+        "--msvc=latest",
+        "--output-dir=" + LAUNCHER_DIST,
+        "--output-filename=AutoTest.exe",
+        "--remove-output",
+    ]
     if os.path.isfile(icon):
-        # 外层 AutoTest.exe 才是资源管理器/任务栏显示的那个, 必须带新图标
-        args += ["--icon", icon]
+        args.append("--windows-icon-from-ico=" + icon)
     args.append(os.path.join(ROOT, "tools", "nuitka_launcher.py"))
     _run(args)
 

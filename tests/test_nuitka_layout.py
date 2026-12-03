@@ -25,13 +25,20 @@ def test_autotest_data_dir_override(tmp_path):
     assert os.path.normcase(lines[1]) == os.path.normcase(ROOT)
 
 
+def test_launcher_root_uses_onefile_directory(tmp_path, monkeypatch):
+    from tools import nuitka_launcher as launcher
+    monkeypatch.setenv("NUITKA_ONEFILE_DIRECTORY", str(tmp_path))
+    assert launcher._root_dir() == str(tmp_path)
+
+
 def test_launcher_detaches_without_waiting(tmp_path, monkeypatch):
     """启动器拉起 _internal 后必须立即退出, 否则更新脚本无法改名外层 exe."""
     from tools import nuitka_launcher as launcher
 
     root = tmp_path / "app"
-    monkeypatch.setattr(launcher.sys, "executable", str(root / "AutoTest.exe"))
+    monkeypatch.setattr(launcher, "_root_dir", lambda: str(root))
     monkeypatch.setattr(launcher.os.path, "isfile", lambda _p: True)
+    monkeypatch.setenv("_PYI_APPLICATION_HOME_DIR", "old-app")
     calls = {}
 
     class _Proc:
@@ -47,6 +54,7 @@ def test_launcher_detaches_without_waiting(tmp_path, monkeypatch):
     assert launcher.main() == 0
     kwargs = calls["kwargs"]
     assert kwargs["env"]["AUTOTEST_DATA_DIR"] == str(root)
+    assert "_PYI_APPLICATION_HOME_DIR" not in kwargs["env"]
     assert kwargs["creationflags"] & getattr(
         launcher.subprocess, "DETACHED_PROCESS", 0x08)
     assert os.path.basename(calls["args"][0]) == "AutoTest.exe"

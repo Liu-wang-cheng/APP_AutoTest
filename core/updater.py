@@ -838,7 +838,7 @@ def write_target_marker(app_dir, exe_name):
     return path
 
 
-def generate_update_bat(app_dir, pid, exe_name=None, probe_seconds=30):
+def generate_update_bat(app_dir, pid, exe_name=None, probe_seconds=60):
     """生成**目录替换**版自更新脚本, 返回 bat 路径(写在 app_dir 下)。
 
     目录模式(onedir)的更新: 程序文件是 `AutoTest.exe` + `_internal\\`, 用户数据

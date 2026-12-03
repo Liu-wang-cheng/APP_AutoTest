@@ -1073,6 +1073,12 @@ def apply_update_and_restart(win):
         win._detach_log_handler()
     except Exception:
         pass
+    # 双保险: 确保 logger 上没有任何 GUI 桥(重复实例/旧窗口残留)
+    try:
+        from gui.log_bridge import detach_gui_handlers
+        detach_gui_handlers()
+    except Exception:
+        pass
     # ★ 留痕: 这行之后本进程会 os._exit(0)(静默退出) —— 有这行才说明是**更新重启**,
     #   而不是崩溃(见 core/crashlog.py)。
     log.info("[退出] 应用更新: 已启动替换脚本, 本进程即将退出并自动重启")

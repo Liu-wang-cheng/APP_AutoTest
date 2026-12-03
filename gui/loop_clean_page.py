@@ -11,12 +11,11 @@ import time
 from PySide6.QtCore import (QEvent, QObject, QSettings, Qt,
                             QThread, QUrl, Signal)
 from PySide6.QtGui import QColor, QDesktopServices, QPalette
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QDialog,
-                               QFrame,
-                               QGridLayout, QHBoxLayout, QHeaderView,
-                               QLabel, QLineEdit, QMessageBox, QPlainTextEdit,
-                               QPushButton, QSpinBox, QTableWidget,
-                               QTableWidgetItem,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication,
+                               QDialog, QFrame, QGridLayout, QHBoxLayout,
+                               QHeaderView, QLabel, QLineEdit, QMessageBox,
+                               QPlainTextEdit, QPushButton, QSpinBox,
+                               QTableWidget, QTableWidgetItem,
                                QVBoxLayout, QWidget)
 
 from core.apos.status import status_label as _status_label
@@ -45,7 +44,7 @@ class LoopWorker(QThread):
     finished_run = Signal(bool, str, str)      # 完成/原因/结果目录
     def __init__(self, ip, combos, clean_battery, recharge_battery,
                  max_rounds, sample_interval, parent=None, peer=None,
-                 stream=None):
+                 stream=None, exec_mode="battery"):
         super().__init__(parent)
         self._ip = ip
         self._combos = list(combos)
@@ -53,6 +52,7 @@ class LoopWorker(QThread):
         self._recharge = recharge_battery
         self._max = max_rounds
         self._interval = sample_interval
+        self._exec_mode = exec_mode
         self._peer = peer
         self._stream = stream      # 共用设备页的推送会话(可为 None)
         self._stop = threading.Event()
@@ -84,6 +84,7 @@ class LoopWorker(QThread):
                 self._ip, self._combos, clean_battery=self._clean,
                 recharge_battery=self._recharge, max_rounds=self._max,
                 sample_interval=self._interval,
+                exec_mode=self._exec_mode,
                 log_fn=self.log_line.emit, stop_event=self._stop,
                 on_state=self.state.emit,
                 stream=use_stream, mcu=use_mcu)
@@ -142,8 +143,8 @@ class LoopCleanPage(MapCacheMixin, QWidget):
         title = QLabel("循环清扫")
         title.setStyleSheet("font-size:16px;font-weight:700;color:#1e293b;")
         head.addWidget(title)
-        tip = QLabel("按组合轮换：电量 ≥ 清扫电量开始清扫，< 回充电量回充；"
-                     "回站停稳（含烘干中）即开始下一轮，次数 0 表示无限循环。")
+        tip = QLabel("按组合轮换；执行方式见下方：按电量到站即换下一轮，"
+                     "按任务需完整跑完一次清扫。次数 0 表示无限循环。")
         tip.setStyleSheet("color:#94a3b8;font-size:11px;")
         head.addWidget(tip)
         head.addStretch(1)
@@ -169,9 +170,18 @@ class LoopCleanPage(MapCacheMixin, QWidget):
         self.sample_spin.setRange(5, 120)
         self.sample_spin.setValue(15)
         self.sample_spin.setSuffix(" 秒")
+        self.exec_combo = NoWheelComboBox()
+        self.exec_combo.addItem("按电量执行", "battery")
+        self.exec_combo.addItem("按清扫任务执行", "task")
+        self.exec_combo.setToolTip(
+            "按电量：机器人回站充电/烘干即结束当前轮，换下一种组合。\n"
+            "按任务：完整执行一次清扫任务才结束本轮；中途低电回充后"
+            "会等充电到清扫电量再继续当前任务。")
         for spin in (self.low_spin, self.target_spin, self.rounds_spin,
                      self.sample_spin):
             spin.valueChanged.connect(lambda *_: self._save_settings())
+        self.exec_combo.currentIndexChanged.connect(
+            lambda *_: self._save_settings())
         opt_row.addWidget(QLabel("清扫电量"))
         opt_row.addWidget(self.low_spin)
         opt_row.addSpacing(14)
@@ -180,6 +190,9 @@ class LoopCleanPage(MapCacheMixin, QWidget):
         opt_row.addSpacing(14)
         opt_row.addWidget(QLabel("清扫次数"))
         opt_row.addWidget(self.rounds_spin)
+        opt_row.addSpacing(14)
+        opt_row.addWidget(QLabel("执行方式"))
+        opt_row.addWidget(self.exec_combo)
         opt_row.addSpacing(14)
         opt_row.addWidget(QLabel("采样"))
         opt_row.addWidget(self.sample_spin)
@@ -461,6 +474,8 @@ class LoopCleanPage(MapCacheMixin, QWidget):
                                    self.rounds_spin.value())
             self.settings.setValue("loop/sample_interval",
                                    self.sample_spin.value())
+            self.settings.setValue("loop/exec_mode",
+                                   self.exec_combo.currentData())
         except Exception:
             pass
 
@@ -596,6 +611,10 @@ class LoopCleanPage(MapCacheMixin, QWidget):
             except (TypeError, ValueError):
                 continue
             spin.setValue(v)
+        mode = str(self.settings.value("loop/exec_mode") or "battery")
+        idx = self.exec_combo.findData(mode)
+        if idx >= 0:
+            self.exec_combo.setCurrentIndex(idx)
 
     def _collect_combos(self):
         out = []
@@ -729,15 +748,17 @@ class LoopCleanPage(MapCacheMixin, QWidget):
         self.state_label.setText("● 启动中…")
         self.state_label.setStyleSheet("color:#2563eb;font-size:12px;")
         self._append("[启动] %s，%d 个组合，清扫电量 %d%%，回充电量 %d%%，"
-                     "次数 %d" % (ip, len(combos), clean_battery,
-                                  recharge_battery,
-                                  self.rounds_spin.value()))
+                     "次数 %d，%s" % (ip, len(combos), clean_battery,
+                                     recharge_battery,
+                                     self.rounds_spin.value(),
+                                     self.exec_combo.currentText()))
         self.worker = LoopWorker(
             ip, combos, clean_battery, recharge_battery,
             self.rounds_spin.value(),
             float(self.sample_spin.value()), self, peer=self.device,
             stream=(self.device.shared_stream()
-                    if self.device is not None else None))
+                    if self.device is not None else None),
+            exec_mode=str(self.exec_combo.currentData() or "battery"))
         self.worker.log_line.connect(self._append)
         self.worker.state.connect(self._on_state)
         self.worker.finished_run.connect(self._on_finished)
