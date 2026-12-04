@@ -77,15 +77,19 @@ def parse_map_files(raw_map, raw_meta, raw_area, raw_segment=b"",
         except Exception:
             areas = {}
     charger = None
+    charger_phi = None
     if raw_charger:
         try:
-            charger = json.loads(raw_charger.decode("utf-8")).get("charger_pose")
+            _ch = json.loads(raw_charger.decode("utf-8"))
+            charger = _ch.get("charger_pose")
+            charger_phi = _ch.get("charger_phi")
         except Exception:
             charger = None
     return {"width": width, "height": height, "resolution": res,
             "x_min": x_min, "y_min": y_min, "grid": grid,
             "segment": segment, "segment_meta": segment_meta,
-            "areas": areas, "meta": meta, "charger_pose": charger}
+            "areas": areas, "meta": meta, "charger_pose": charger,
+            "charger_phi": charger_phi}
 
 
 def maps_info_path(st, mapid):

@@ -206,7 +206,7 @@ def render_map_png(map_obj, points, out):
 
 
 def _embed_map(ws, base_dir, points):
-    """把「地图 + 点位标记」插到明细页右侧(没有地图快照时跳过)。"""
+    """把「地图 + 点位标记」插到点位明细表下方(没有地图快照时跳过)。"""
     snap = _load_map_snapshot(os.path.join(base_dir, "map.json"))
     if not snap:
         return ""
@@ -221,8 +221,9 @@ def _embed_map(ws, base_dir, points):
         disp_w = min(1000, native_w)
         img.width = disp_w
         img.height = int(round(native_h * disp_w / float(native_w)))
-        ws.add_image(img, "K2")
-        ws.column_dimensions["K"].width = 18
+        # 数据表最后一行为 2+len(points), 再空一行放图(用户 2026-12-04)
+        anchor_row = 2 + len(points or []) + 2
+        ws.add_image(img, "A%d" % anchor_row)
         return png
     except Exception:
         return ""
@@ -323,31 +324,30 @@ def build_report(result, path=None):
 
     # ── 点位明细 ──
     ws2 = wb.create_sheet("点位明细")
-    for col, width in zip("ABCDEFGHIJ", (6, 18, 14, 12, 14, 10, 10, 12, 12, 30)):
+    for col, width in zip("ABCDEFGHIJ",
+                          (6, 18, 14, 14, 12, 14, 10, 10, 12, 30)):
         ws2.column_dimensions[col].width = width
     r = 1
-    r = header(ws2, r, ["序号", "目标坐标(mm)", "定位开始", "定位耗时",
-                        "定位方式", "定位结果", "匹配率", "定位移动距离",
-                        "导航点偏移", "失败原因"])
+    r = header(ws2, r, ["序号", "目标坐标(mm)", "开始时间", "结束时间",
+                        "定位耗时", "定位方式", "定位结果", "匹配率",
+                        "重定位误差", "失败原因"])
     ws2.row_dimensions[1].height = 22
     for p in result.get("points") or []:
         put(ws2, r, 1, p.get("index"), align="center")
         put(ws2, r, 2, "(%s, %s)" % (p.get("x"), p.get("y")), align="center")
         put(ws2, r, 3, p.get("start_time", ""), align="center")
-        put(ws2, r, 4, ("%.1f s" % p["elapsed"])
+        put(ws2, r, 4, p.get("end_time", ""), align="center")
+        put(ws2, r, 5, ("%.1f s" % p["elapsed"])
             if p.get("elapsed") is not None else "—", align="center")
-        put(ws2, r, 5, p.get("method", ""), align="center")
+        put(ws2, r, 6, p.get("method", ""), align="center")
         fill = RESULT_FILL.get(p.get("result", ""))
-        put(ws2, r, 6, p.get("result", ""), align="center", fill=fill,
+        put(ws2, r, 7, p.get("result", ""), align="center", fill=fill,
             bold=bool(fill))
-        put(ws2, r, 7, ("%.1f%%" % (p["match_pct"] * 100))
+        put(ws2, r, 8, ("%.1f%%" % (p["match_pct"] * 100))
             if p.get("match_pct") is not None else "—", align="center")
         dev = ("%.2f m" % p["deviation"]
                if p.get("deviation") is not None else "—")
-        put(ws2, r, 8, dev, align="center")
-        nav_off = ("%.2f m" % p["nav_offset"]
-                   if p.get("nav_offset") is not None else "—")
-        put(ws2, r, 9, nav_off, align="center")
+        put(ws2, r, 9, dev, align="center")
         put(ws2, r, 10, p.get("reason", ""), wrap=True)
         border_row(ws2, r, DETAIL_COLS)
         r += 1

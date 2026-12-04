@@ -197,3 +197,22 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python tools/release.py --version ${{ steps.ver.outputs.VERSION }} --no-ci-check
+
+      # 用户 2026-12-04: 发布成功后给钉钉群发"工具名称+版本号+变更摘要"。
+      # ★ 正式发布用**正式机器人**的 secret(_RELEASE); 调试/测试仍用
+      #   DINGTALK_WEBHOOK / DINGTALK_SECRET(调试群), 两者互不打扰。
+      # ★ 通知失败绝不能影响发版(continue-on-error); secrets 不能写进 if:,
+      #   所以"没配 webhook 就跳过"放在 run 里判断。
+      - name: 钉钉发布通知
+        if: github.event.inputs.dry_run != 'true'
+        continue-on-error: true
+        shell: pwsh
+        env:
+          DINGTALK_WEBHOOK: ${{ secrets.DINGTALK_WEBHOOK_RELEASE }}
+          DINGTALK_SECRET: ${{ secrets.DINGTALK_SECRET_RELEASE }}
+        run: |
+          if (-not $env:DINGTALK_WEBHOOK) {
+            Write-Host "未配置正式钉钉机器人(DINGTALK_WEBHOOK_RELEASE)，跳过钉钉通知"
+            exit 0
+          }
+          python tools/notify_release.py --version ${{ steps.ver.outputs.VERSION }}

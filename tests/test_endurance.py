@@ -181,6 +181,9 @@ def test_fault_event_from_log_line_formats():
         "station_clean_water_pump_short"
     assert fault_event_from_log_line(
         '{"error_code": 156, "is_error": true}') == ""
+    # error_type 只是字段名, 不是故障事件(2026-12-04 实测刷屏)
+    assert fault_event_from_log_line(
+        '{"error_type": 3, "error_code": 0}') == ""
     assert fault_event_from_log_line("normal clean log") == ""
 
 
@@ -425,6 +428,34 @@ def test_keepalive_restarts_after_grace_expires(monkeypatch):
     assert sleeps == []                       # 第一次就成功, 无需退避睡眠
     assert logs == ["[推送] 数据流已重新订阅"]
     assert state["since"] > _t.time() - 5      # 重连后重新计宽限
+
+
+def test_keepalive_refreshes_before_restarting():
+    """推送停滞先重发订阅续期, 不重建会话(用户 2026-12-04)."""
+    from core import endurance as en
+    import time as _t
+    logs = []
+
+    class St:
+        running = True
+
+        def last_event(self):
+            return _t.time() - 200
+
+        def refresh_subscription(self):
+            return True
+
+        def start(self, *a, **k):
+            raise AssertionError("续期有效时不应重建会话")
+
+        def read(self, *a, **k):
+            return {}
+
+    state = {"since": _t.time() - 100}
+    assert en._keepalive(St(), state, logs.append,
+                         "1.2.3.4", ["/A"]) is False
+    assert logs[-1].startswith("[推送] 推送停滞, 已重发订阅续期")
+    assert state["refresh_tries"] == 1
 
 
 def test_line_ts_uses_log_time_with_clock_offset():

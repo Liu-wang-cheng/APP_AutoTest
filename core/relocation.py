@@ -46,23 +46,31 @@ _maps_info = maps_info
 _maps_info_path = maps_info_path
 from core.apos.mcu import McuStream
 from core.apos.service import ParamService
-from core.apos.status import (CHARGING_STATUSES, IDLE_STATUSES,
+from core.apos.status import (CHARGING_STATUSES, CLEAN_STATUSES,
+                              IDLE_STATUSES,
                               status_label as _status_label)
 from core.apos.stream import UploadStream
 from core.apos.test_runtime import status as _status
 from core.driver import (BASE_DIR, REPORT_SUBDIRS, test_log_path,
                          unique_path)
 from core.endurance import _abs_out_dir, _fmt_duration, _now
+from core.area_clean_nav import (STEP_GAP_S as NAV_STEP_GAP_S,
+                                 navigate_area_clean,
+                                 read_status as nav_read_status)
+from core.charge_guard import (battery_pct as _guard_battery_pct,
+                               wait_charge_to, wait_ready_before_test)
 from core.loop_clean import point_area_entry
 
 #: 默认参数
 POINT_COUNT = 30
-NAV_TIMEOUT_S = 300.0          # 单次导航尝试上限
+NAV_TIMEOUT_S = 0.0            # 不设导航超时(用户 2026-12-04): 0=一直等到达
 NAV_RETRIES = 3                # 同一点连续导航失败上限(达到即跳过)
 MOVE_TARGET_TOL_M = 0.25       # move_target 到点容差(比定点清扫导航更精确)
 ARRIVE_TOL_M = 1.05            # 到达点位容差(点是小区域, 停在区域内即可)
 POSE_TOL_M = 0.20              # 重定位后位姿与目标偏差阈值
-POINT_SIDE_MM = 1500           # 定点清扫区域边长(与 AP 一致)
+POINT_SIDE_MM = 1500           # 重定位后重新清扫/判定区域边长(与 AP 一致)
+NAV_SIDE_MM = 300              # 导航到点使用 300mm 区域(用户 2026-12-04)
+RESUME_SIDE_MM = 300           # 重定位后重新下发清扫区域 300mm×300mm
 
 _STREAM_PATHS = ("/CleanTask/CleanAppStatus",
                  "/BatteryBattery/BatteryLevel")
@@ -98,6 +106,13 @@ _FINISH_MARKERS = (
     "slam_node_location_done",
     "navigator_node_done",
 )
+#: 真正表示"重定位任务结束"的标记; SVM 匹配成功只说明本次匹配成功,
+#: 固件可能还会继续探索/二次匹配, 不能立刻结束/停机
+_TASK_DONE_MARKERS = _FINISH_MARKERS + (
+    "done! location_type_[",
+    "mls_done",
+    "relocation success",
+)
 #: 单次匹配尝试失败: 固件会继续探索/重试, 不能当最终失败
 _ATTEMPT_FAIL_MARKERS = (
     "lidar_match_result_failed",
@@ -117,6 +132,11 @@ _FATAL_FAULTS = frozenset({
     "error_wheel_lift_error", "error_wheel_lift_left_open_short_circuit",
     "error_wheel_lift_right_open_short_circuit",
 })
+#: 测试自身暂停任务产生的状态事件, 不是机器人硬件故障, 不计入
+#: "连续3次故障"重试/停止判定(用户 2026-12-04)
+_FAULT_EVENTS_IGNORE = frozenset({
+    "error_status_pause_auto_test_running",
+})
 #: 启动重定位: 清扫任务内部也是发这个事件(键名来自机器人日志实测)
 RELOCATION_EVENT = {
     "node_name": "move_location",
@@ -131,7 +151,9 @@ CLEAN_SETTLE_S = 10
 #: 地图操作之间的间隔(秒): 太快会出时序问题(用户 2026-11-30)
 GAP_S = 5.0
 #: 重定位成功后等机器人重新进入清扫路径(zigzag)的超时(秒)
-RESUME_TIMEOUT_S = 180.0
+#: 重定位后等待回目标区域的上限; 0=不限(用户 2026-12-04: 只由设备
+#: 报不可达/机器人报错/回充/用户停止中止, 不按时间截断)
+RESUME_TIMEOUT_S = 0.0
 #: 重新进入清扫路径时, 位姿离目标点的允许偏差(区域半对角线约 1.06m)
 RESUME_DEV_TOL_M = 2.0
 #: 原生保存当前地图(打包成已注册 bkmap), 走 task_manager 事件
@@ -164,6 +186,39 @@ def _seg_world_mm(x, y, meta):
             int(round((y0 + (y + 0.5) * res) * 1000)))
 
 
+def room_id_at(map_data, x_mm, y_mm):
+    """世界坐标(毫米)所在房间 id; 不在房间/未知区域返回 0.
+
+    优先用 App 分区栅格(grid, 值 1..N = 房间 id), 回退分割图 segment。
+    用于"同房间连续 3 点不可达则排除该房间"(用户 2026-12-04)。
+    """
+    if not isinstance(map_data, dict):
+        return 0
+    sources = ((map_data.get("grid"), map_data),
+               (map_data.get("segment"), map_data.get("segment_meta")))
+    for arr, meta in sources:
+        if not arr or not isinstance(meta, dict):
+            continue
+        w = int(meta.get("width") or 0)
+        h = int(meta.get("height") or 0)
+        res = float(meta.get("resolution") or 0.05)
+        if w <= 0 or h <= 0 or res <= 0:
+            continue
+        col = int(math.floor(
+            (float(x_mm) / 1000.0 - float(meta.get("x_min") or 0.0)) / res))
+        row = int(math.floor(
+            (float(y_mm) / 1000.0 - float(meta.get("y_min") or 0.0)) / res))
+        if not (0 <= col < w and 0 <= row < h):
+            continue
+        try:
+            v = int(arr[row * w + col])
+        except (IndexError, ValueError):
+            continue
+        if v not in (0, 15, 127, 255):
+            return v
+    return 0
+
+
 def _grid_free(grid, meta, x_mm, y_mm, radius_cells=2):
     """世界坐标(m m)周围 radius 格是否都是自由格(127)。
 
@@ -186,7 +241,8 @@ def _grid_free(grid, meta, x_mm, y_mm, radius_cells=2):
     for dy in range(-r, r + 1):
         base = (row + dy) * w
         for dx in range(-r, r + 1):
-            if grid[base + col + dx] != 127:
+            # 地图值: 0=障碍, 127=未知/图外, 1..126=可通行
+            if grid[base + col + dx] in (0, 127):
                 return False
     return True
 
@@ -215,6 +271,55 @@ def _in_forbid(x_mm, y_mm, forbid_areas):
         if len(pts) >= 3 and _point_in_poly(x_mm, y_mm, pts):
             return True
     return False
+
+
+def _dist_seg2(px, py, ax, ay, bx, by):
+    """点到线段的最短距离平方."""
+    dx, dy = bx - ax, by - ay
+    if dx == 0 and dy == 0:
+        return (px - ax) ** 2 + (py - ay) ** 2
+    t = ((px - ax) * dx + (py - ay) * dy) / float(dx * dx + dy * dy)
+    t = max(0.0, min(1.0, t))
+    cx, cy = ax + t * dx, ay + t * dy
+    return (px - cx) ** 2 + (py - cy) ** 2
+
+
+def _near_forbid(x_mm, y_mm, forbid_areas, margin_mm=300):
+    """点是否在禁区内, 或距禁区边界不足 margin(毫米)."""
+    m2 = float(margin_mm) ** 2
+    for area in forbid_areas or ():
+        if not isinstance(area, dict):
+            continue
+        if area.get("active") not in ("forbid", True):
+            continue
+        pts = area.get("vertexs") or []
+        if len(pts) < 3:
+            continue
+        if _point_in_poly(x_mm, y_mm, pts):
+            return True
+        n = len(pts)
+        for i in range(n):
+            ax, ay = pts[i][0], pts[i][1]
+            bx, by = pts[(i + 1) % n][0], pts[(i + 1) % n][1]
+            if _dist_seg2(x_mm, y_mm, ax, ay, bx, by) <= m2:
+                return True
+    return False
+
+
+def _charger_mm(charger_pose):
+    """充电桩坐标 -> 毫米; 支持 [x, y](米) / {x, y}(米)."""
+    try:
+        if isinstance(charger_pose, (list, tuple)) and len(charger_pose) >= 2:
+            return float(charger_pose[0]) * 1000.0, \
+                float(charger_pose[1]) * 1000.0
+        if isinstance(charger_pose, dict):
+            x = charger_pose.get("x", charger_pose.get("X"))
+            y = charger_pose.get("y", charger_pose.get("Y"))
+            if x is not None and y is not None:
+                return float(x) * 1000.0, float(y) * 1000.0
+    except (TypeError, ValueError):
+        pass
+    return None
 
 
 def _farthest_points(cands, k):
@@ -292,7 +397,10 @@ def _allocate_rooms(rooms, count):
 
 def sample_points(segment, seg_meta, count=POINT_COUNT, min_dist_m=1.0,
                   edge_cells=4, grid=None, grid_meta=None,
-                  forbid_areas=None, exclude=None):
+                  forbid_areas=None, exclude=None, blocked=None,
+                  block_radius_mm=1000, exclude_rooms=None,
+                  forbid_margin_mm=300, charger_pose=None,
+                  charger_clear_mm=300):
     """从房间分割图里采样 count 个覆盖各房间的点位(毫米坐标)。
 
     候选格: 分割 id 不是 0/15/255, 且上下左右 edge_cells 格内仍是同一房间
@@ -317,6 +425,15 @@ def sample_points(segment, seg_meta, count=POINT_COUNT, min_dist_m=1.0,
     edge = int(edge_cells)
     step = 2
     excl = {(int(x), int(y)) for x, y in (exclude or ())}
+    blocked = [(float(x), float(y)) for x, y in (blocked or ())]
+    ex_rooms = {int(v) for v in (exclude_rooms or ())}
+    br2 = float(block_radius_mm) ** 2
+    charger_xy = _charger_mm(charger_pose)
+    charger_r2 = float(charger_clear_mm) ** 2
+
+    def _blocked(xm, ym):
+        return any((xm - bx) ** 2 + (ym - by) ** 2 <= br2
+                   for bx, by in blocked)
     rooms = {}
     if grid and grid_meta:
         # 栅格图里的 1..N 就是 App 的实际房间分区(room id), 按房间取候选点
@@ -329,16 +446,20 @@ def sample_points(segment, seg_meta, count=POINT_COUNT, min_dist_m=1.0,
         room_ids = seg_ids & grid_ids
         if not room_ids:
             room_ids = {v for v in grid_ids if 0 < v < 127}
-        for row in range(edge, gh - edge, step):
+        # 墙边留足余量: 至少 8 格(40cm)内都还是同一房间, 避免选到
+        # 太靠墙/门口的点导致无法到达(用户 2026-12-04)
+        clear = max(int(edge), 8)
+        offs = sorted({-clear, -clear // 2, 0, clear // 2, clear})
+        for row in range(clear, gh - clear, step):
             base = row * gw
-            for col in range(edge, gw - edge, step):
+            for col in range(clear, gw - clear, step):
                 v = grid[base + col]
-                if v not in room_ids:
+                if v not in room_ids or v in ex_rooms:
                     continue
                 ok = True
-                for dy in (-edge, 0, edge):
+                for dy in offs:
                     r = (row + dy) * gw
-                    for dx in (-edge, 0, edge):
+                    for dx in offs:
                         if grid[r + col + dx] != v:
                             ok = False
                             break
@@ -349,7 +470,14 @@ def sample_points(segment, seg_meta, count=POINT_COUNT, min_dist_m=1.0,
                 xm, ym = _grid_world_mm(col, row, grid_meta)
                 if excl and (int(xm), int(ym)) in excl:
                     continue
-                if forbid_areas and _in_forbid(xm, ym, forbid_areas):
+                if forbid_areas and _near_forbid(
+                        xm, ym, forbid_areas, forbid_margin_mm):
+                    continue
+                if charger_xy is not None and \
+                        (xm - charger_xy[0]) ** 2 + \
+                        (ym - charger_xy[1]) ** 2 <= charger_r2:
+                    continue
+                if blocked and _blocked(xm, ym):
                     continue
                 rooms.setdefault(v, []).append((xm, ym))
     else:
@@ -357,7 +485,7 @@ def sample_points(segment, seg_meta, count=POINT_COUNT, min_dist_m=1.0,
             base = y * w
             for x in range(edge, w - edge, step):
                 v = segment[base + x]
-                if v in (0, 15, 255):
+                if v in (0, 15, 255) or v in ex_rooms:
                     continue
                 ok = True
                 for dy in (-edge, 0, edge):
@@ -373,7 +501,14 @@ def sample_points(segment, seg_meta, count=POINT_COUNT, min_dist_m=1.0,
                 xm, ym = _seg_world_mm(x, y, seg_meta)
                 if excl and (int(xm), int(ym)) in excl:
                     continue
-                if forbid_areas and _in_forbid(xm, ym, forbid_areas):
+                if forbid_areas and _near_forbid(
+                        xm, ym, forbid_areas, forbid_margin_mm):
+                    continue
+                if charger_xy is not None and \
+                        (xm - charger_xy[0]) ** 2 + \
+                        (ym - charger_xy[1]) ** 2 <= charger_r2:
+                    continue
+                if blocked and _blocked(xm, ym):
                     continue
                 rooms.setdefault(v, []).append((xm, ym))
     if not rooms:
@@ -385,7 +520,7 @@ def sample_points(segment, seg_meta, count=POINT_COUNT, min_dist_m=1.0,
             base = y * w
             for x in range(edge, w - edge, step):
                 v = segment[base + x]
-                if v in (0, 15, 255):
+                if v in (0, 15, 255) or v in ex_rooms:
                     continue
                 ok = True
                 for dy in (-edge, 0, edge):
@@ -397,9 +532,15 @@ def sample_points(segment, seg_meta, count=POINT_COUNT, min_dist_m=1.0,
                     if not ok:
                         break
                 if ok:
-                    if excl:
+                    if excl or blocked or charger_xy is not None:
                         xm, ym = _seg_world_mm(x, y, seg_meta)
-                        if (int(xm), int(ym)) in excl:
+                        if excl and (int(xm), int(ym)) in excl:
+                            continue
+                        if charger_xy is not None and \
+                                (xm - charger_xy[0]) ** 2 + \
+                                (ym - charger_xy[1]) ** 2 <= charger_r2:
+                            continue
+                        if blocked and _blocked(xm, ym):
                             continue
                     cand.append((x, y))
         pts = []
@@ -437,7 +578,10 @@ def plan_points(map_data, count=POINT_COUNT):
     return sample_points(map_data.get("segment"),
                          map_data.get("segment_meta"), count,
                          grid=map_data.get("grid"), grid_meta=map_data,
-                         forbid_areas=_forbid_areas(map_data))
+                         forbid_areas=_forbid_areas(map_data),
+                         forbid_margin_mm=300,
+                         charger_pose=map_data.get("charger_pose"),
+                         charger_clear_mm=300)
 
 
 # ── 纯函数: 重定位日志解析/判定 ───────────────────────────────────
@@ -458,6 +602,7 @@ def parse_relocation_logs(lines, info=None):
     info.setdefault("evidence", [])
     info.setdefault("attempt_failures", [])
     info.setdefault("pose", None)
+    info.setdefault("task_done", False)
     last_pose = None
     for line in lines or ():
         low = str(line).lower()
@@ -494,6 +639,8 @@ def parse_relocation_logs(lines, info=None):
         elif any(k in low for k in _FINISH_MARKERS):
             info["finished"] = True
             info["evidence"].append(line.strip()[:200])
+        if any(k in low for k in _TASK_DONE_MARKERS):
+            info["task_done"] = True
         # 单次匹配失败只记录, 固件会重试; 后面若成功仍算成功
         for marker in _ATTEMPT_FAIL_MARKERS:
             if marker in low:
@@ -667,6 +814,23 @@ def _pose(st):
     except Exception:
         return {}
     return (data or {}).get("data") or {}
+
+
+def _pose_reset_like(pose, target_mm):
+    """位姿贴近地图原点(<0.2m)但目标离原点很远时, 视为复位值。
+
+    地图重载/重定位瞬间 global_pose 可能停在原点附近(非精确 0),
+    `_pose_usable` 会误认为有效, 算出来就是"到原点的距离"。
+    """
+    if not _pose_usable(pose):
+        return False
+    try:
+        x = float(pose.get("X") or 0) * 1000.0
+        y = float(pose.get("Y") or 0) * 1000.0
+        t = math.hypot(float(target_mm[0]), float(target_mm[1]))
+        return math.hypot(x, y) < 200.0 and t > 2000.0
+    except (TypeError, ValueError):
+        return False
 
 
 def _pose_usable(pose):
@@ -1067,7 +1231,38 @@ def run_relocation_test(ip, count=POINT_COUNT, pose_tol=POSE_TOL_M,
         if log_fn is not None:
             log_fn(msg)
 
+    def _stamp_point(row):
+        """给点位补开始/结束时间与总耗时(成功/失败/异常距离都要有)."""
+        try:
+            now = time.time()
+            begin = row.get("_begin_ts")
+            if not begin:
+                begin = now
+                row["_begin_ts"] = begin
+            if not row.get("start_time"):
+                row["start_time"] = time.strftime(
+                    "%H:%M:%S", time.localtime(begin))
+            row["end_time"] = time.strftime("%H:%M:%S",
+                                            time.localtime(now))
+            if row.get("elapsed") is None:
+                row["elapsed"] = round(now - begin, 1)
+            row["total_elapsed"] = round(now - begin, 1)
+        except Exception:
+            pass
+
     def _emit(state):
+        if state.get("kind") == "point":
+            r = state.get("row")
+            if isinstance(r, dict):
+                _stamp_point(r)
+                # 同步到落盘的那一行(emit 传的是 dict 副本)
+                for stored in result.get("points") or []:
+                    if stored.get("index") == r.get("index"):
+                        for key in ("start_time", "end_time", "elapsed",
+                                    "total_elapsed", "_begin_ts"):
+                            if key in r:
+                                stored[key] = r[key]
+                        break
         if on_state is not None:
             try:
                 on_state(state)
@@ -1167,6 +1362,32 @@ def run_relocation_test(ip, count=POINT_COUNT, pose_tol=POSE_TOL_M,
             mcu = None
     svc = ParamService(None, stream=st, mcu=mcu)
 
+    # 测试开始前清理进行中的任务: 清扫中先结束清扫; 回充中/对桩中先结束
+    # 回充。充电/充满/烘干/集尘/洗拖布视为已上桩完成, 不动(用户 2026-12-04)
+    try:
+        _s0 = nav_read_status(st)
+    except Exception:
+        _s0 = ""
+    if _s0 in CLEAN_STATUSES:
+        _log("[准备] 检测到清扫任务(%s), 先结束清扫"
+             % (_status_label(_s0) or _s0))
+        _stop_clean_idle(st, svc, 20.0, _stopped)
+    elif _s0 in ("work_status_back_charge",
+                 "work_status_back_charge_pause",
+                 "work_status_go_charge",
+                 "work_status_base_station"):
+        _log("[准备] 检测到回充进行中(%s), 先结束回充"
+             % (_status_label(_s0) or _s0))
+        try:
+            st.post_event("/event/task_manager", "stop_find_charger", {})
+        except Exception:
+            pass
+        try:
+            svc.stop_clean()
+        except Exception:
+            pass
+        _wait_idle(st, 20.0, _stopped)
+
     # 重定位测试统一用“仅扫模式”启动清扫(用户 2026-12-01)
     try:
         if svc.set_clean_mode("sweepOnly"):
@@ -1227,6 +1448,8 @@ def run_relocation_test(ip, count=POINT_COUNT, pose_tol=POSE_TOL_M,
         remote_fault_ts[0] = now
         try:
             for ev in read_remote_fault_events(ip):
+                if ev in _FAULT_EVENTS_IGNORE:
+                    continue
                 if ev in remote_fault_seen:
                     continue
                 remote_fault_seen.add(ev)
@@ -1249,6 +1472,10 @@ def run_relocation_test(ip, count=POINT_COUNT, pose_tol=POSE_TOL_M,
         else:
             _pose_fail_count[0] = 0
         return p
+
+    def _pose_valid_for(p, target_mm):
+        """有效且不是"原点附近复位值"的位姿."""
+        return _pose_usable(p) and not _pose_reset_like(p, target_mm)
 
     try:
         # 休眠态下发清扫任务会被忽略(实测 start_area_clean 返回 False),
@@ -1284,6 +1511,11 @@ def run_relocation_test(ip, count=POINT_COUNT, pose_tol=POSE_TOL_M,
 
         #: 区域不可达时自动换点: 换过/测过的坐标不再选
         used_xy = {(int(x), int(y)) for x, y in points}
+        #: 无法到达的坐标: 之后选点排除其周围 1m 范围
+        blocked_xy = []
+        #: 同房间连续 3 个点位不可达 -> 排除该房间(用户 2026-12-04)
+        room_fail_streak = {}
+        excluded_rooms = set()
 
         def _sample_more():
             """换一个未用过的点位(优先离已有点最远的候选)。"""
@@ -1293,7 +1525,12 @@ def run_relocation_test(ip, count=POINT_COUNT, pose_tol=POSE_TOL_M,
                     max(8, int(count)), grid=map_data.get("grid"),
                     grid_meta=map_data,
                     forbid_areas=_forbid_areas(map_data),
-                    exclude=used_xy)
+                    forbid_margin_mm=300,
+                    charger_pose=map_data.get("charger_pose"),
+                    charger_clear_mm=300,
+                    exclude=used_xy, blocked=blocked_xy,
+                    block_radius_mm=1000,
+                    exclude_rooms=excluded_rooms)
             except Exception:
                 return None
             cand = [(int(x), int(y)) for x, y in cand
@@ -1309,6 +1546,8 @@ def run_relocation_test(ip, count=POINT_COUNT, pose_tol=POSE_TOL_M,
 
         def _swap_point(idx, row, need_cleanup=False):
             """区域不可达: 该点不记入报告, 自动换新点位按同一序号重测。"""
+            if row.get("x") is not None and row.get("y") is not None:
+                blocked_xy.append((int(row["x"]), int(row["y"])))
             if need_cleanup:
                 _stop_clean_idle(st, svc, 20.0, _stopped)
             if result.get("points") and result["points"][-1] is row:
@@ -1332,6 +1571,23 @@ def run_relocation_test(ip, count=POINT_COUNT, pose_tol=POSE_TOL_M,
             time.sleep(float(GAP_S))
             return True
 
+        def _note_unreachable(tx, ty):
+            """同房间连续 3 个点位不可达 -> 排除该房间后续选点."""
+            rid = room_id_at(map_data, tx, ty)
+            if not rid:
+                return
+            room_fail_streak[rid] = room_fail_streak.get(rid, 0) + 1
+            if room_fail_streak[rid] >= 3 and rid not in excluded_rooms:
+                excluded_rooms.add(rid)
+                _log("[房间] 房间 %d 连续 3 个点位不可达, 已排除该房间"
+                     % rid)
+
+        # 开测前电量守卫(用户 2026-12-04): 机器人正在充电/充满/烘干且
+        # 电量不足 50% 时先等充电; 其他状态不看电量。等待期间用户点停止,
+        # 下面的循环首行会立即退出。
+        wait_ready_before_test(st, svc=svc, min_pct=50.0, log=_log,
+                               stopped=_stopped)
+
         last_log_ts = time.time()
         idx = 0
         while idx < len(points):
@@ -1341,10 +1597,12 @@ def run_relocation_test(ip, count=POINT_COUNT, pose_tol=POSE_TOL_M,
                 break
             row = {"index": idx + 1, "x": tx, "y": ty, "result": "",
                    "method": "", "match_pct": None, "deviation": None,
-                   "deviation_kind": "", "start_time": "", "elapsed": None,
-                   "reason": "", "attempts": 0, "arrive_dev": None,
-                   "pose_after": None, "robot_errors": [],
-                   "map_after_id": None, "map_same": None,
+                   "deviation_kind": "",
+                   "start_time": time.strftime("%H:%M:%S"),
+                   "end_time": "", "elapsed": None, "total_elapsed": None,
+                   "_begin_ts": time.time(), "reason": "", "attempts": 0,
+                   "arrive_dev": None, "pose_after": None,
+                   "robot_errors": [], "map_after_id": None, "map_same": None,
                    "resume_path": None, "resume_dev": None}
             result["points"].append(row)
             _emit({"kind": "point", "index": idx, "row": dict(row)})
@@ -1357,9 +1615,39 @@ def run_relocation_test(ip, count=POINT_COUNT, pose_tol=POSE_TOL_M,
             if _restore_original_map(st, svc, mapid, bkmap, _stopped, _log):
                 time.sleep(float(GAP_S))
 
+            # 暂停态下 set_area_info/start_area_clean 会直接返回 False,
+            # 机器人原地不动: 每点开始前先确认并结束暂停任务
+            try:
+                _s_now = nav_read_status(st)
+            except Exception:
+                _s_now = ""
+            if "pause" in _s_now:
+                _log("[准备] 检测到暂停态(%s), 先结束当前任务"
+                     % (_status_label(_s_now) or _s_now))
+                if not _stop_clean_idle(st, svc, 20.0, _stopped):
+                    # 长跑后 APOS 会话可能失效: 事件发不到机器人,
+                    # 暂停态清不掉(实测 2026-12-04 点 18)
+                    if _restart_stream():
+                        _log("[准备] 暂停态未清除, 已重连 APOS 流, 重试")
+                        _stop_clean_idle(st, svc, 20.0, _stopped)
+
+            # 该房间连续 3 点不可达已被排除: 换到其他房间的点
+            _room = room_id_at(map_data, tx, ty)
+            if _room and _room in excluded_rooms:
+                _log("[点 %d] 房间 %d 已排除(连续不可达), 自动换点"
+                     % (idx + 1, _room))
+                _swap_point(idx, row, need_cleanup=False)
+                continue
+            # 已排队点位若距不可达坐标 1m 内, 也提前换掉(用户 2026-12-04)
+            if blocked_xy and any(
+                    (tx - bx) ** 2 + (ty - by) ** 2 <= 1000 ** 2
+                    for bx, by in blocked_xy):
+                _log("[点 %d] 距不可达坐标 1m 内, 自动换点" % (idx + 1))
+                _swap_point(idx, row, need_cleanup=False)
+                continue
+
             # ── 1) 导航(定点区域清扫), 连续 nav_retries 次失败 -> 跳过 ──
             arrived = False
-            pose = {}
             failed_nav = ""
             unreachable = False
             back_charge = False
@@ -1369,6 +1657,8 @@ def run_relocation_test(ip, count=POINT_COUNT, pose_tol=POSE_TOL_M,
             fatal_tilt = False
             fatal_fault = ""
             loc_failed = False
+            fault_streak = 0
+            fault_abort = False
             # 首点与其余点走完全相同的重定位流程(用户 2026-12-02)
             # max(1, ...): nav_retries=0 时循环体不执行, 后面的 `attempt`
             # 会因未赋值而 NameError; 至少跑一次尝试也更符合语义。
@@ -1377,88 +1667,122 @@ def run_relocation_test(ip, count=POINT_COUNT, pose_tol=POSE_TOL_M,
                 #   用户就点了停止时, 循环会被 break 跳过赋值, 循环后的
                 #   `if attempt_tilt` 会抛 UnboundLocalError(表现为"启动失败")。
                 attempt_tilt = False
+                attempt_faults = []
+                fatal_fault = ""
                 if _stopped():
                     break
                 row["attempts"] = attempt
                 back_charge = False
-                # 到点导航前先保证机器人空闲、底盘可导航; 在桩上先下桩。
-                _st_now = _status(st)
-                if (_st_now in CHARGING_STATUSES
-                        or _st_now == "work_status_base_station"):
-                    _log("[点 %d] 机器人在桩上(%s), 先下桩再导航"
-                         % (idx + 1, _status_label(_st_now)))
-                    try:
-                        svc.start_total_clean()
-                    except Exception:
-                        pass
-                    time.sleep(5)
-                    st.post_event("/event/task_manager", "pause_clean_task", {})
-                    time.sleep(1)
-                    try:
-                        svc.stop_clean()
-                    except Exception:
-                        pass
-                    _wait_idle(st, 30.0, _stopped)
-                elif _st_now not in IDLE_STATUSES:
-                    _stop_clean_idle(st, svc, 20.0, _stopped)
-                pid = _sweeper_pid(ip)
-                if pid is None:
-                    failed_nav = "取不到 app_sweeper2 进程号"
-                    _log("[点 %d] 导航第 %d 次失败：%s"
-                         % (idx + 1, attempt, failed_nav))
-                    time.sleep(2)
-                    continue
-                try:
-                    svc.set_carrier_work_mode("CARRIER_WORK_NORMAL")
-                except Exception:
-                    pass
-                t0 = time.time()
+                # 不再单独下发下桩/转空闲: 直接下发划区清扫, 机器人会自动
+                # 下桩并导航到目标点(与回充测试一致, 用户 2026-12-04)
+                # 导航方式: 定点区域清扫, 不用 move_target
                 failed_nav = ""
                 loc_fail_event = False
-                if not st.post_event(
-                        "/event/move_manager", "navigator_start_node",
-                        {"node_name": "move_target", "process_id": int(pid),
-                         "x": int(tx), "y": int(ty)}):
-                    failed_nav = "move_target 下发失败"
-                    _log("[点 %d] 导航第 %d 次失败：%s"
-                         % (idx + 1, attempt, failed_nav))
-                    time.sleep(2)
-                    continue
-                _log("[点 %d] 导航第 %d 次: move_target → (%d, %d)mm"
-                     % (idx + 1, attempt, tx, ty))
-                while time.time() - t0 < float(nav_timeout):
-                    if _stopped():
-                        break
-                    time.sleep(2)
-                    pose = _pose_now()
-                    dev = pose_deviation_m(pose, (tx, ty))
-                    if dev is not None and dev <= MOVE_TARGET_TOL_M:
-                        arrived = True
-                        row["arrive_dev"] = round(dev, 3)
-                        row["arrive_pose"] = dict(pose)
-                        break
-                    status = _status(st)
+                last_log_ts = time.time()
+                # 故障后先发"继续清扫"尝试恢复, 观察一段时间再判失败
+                error_first_ts = None
+                error_resume_ts = 0.0
+                error_resume_sent = False
+
+                def _nav_monitor(status, pose, batch, elapsed):
+                    """重定位专有检查: 故障/建图/回充/定位失败/倾斜/不可达."""
+                    nonlocal attempt_tilt, loc_fail_event, failed_nav
+                    nonlocal unreachable, map_rebuilt, back_charge
+                    nonlocal back_charge_locfail, fatal_fault, loc_failed
+                    nonlocal error_first_ts, error_resume_ts
+                    nonlocal error_resume_sent
                     _check_remote_faults(row, status)
-                    if status in ("work_status_error",):
-                        failed_nav = "机器人报错(%s)" % _status_label(status)
-                        break
-                    if status in ("work_status_explore_map",
-                                  "work_status_build_map"):
+                    for line in batch:
+                        low = line.lower()
+                        if ("error_tilt_do_task" in low
+                                or "请勿倾斜面上启动事件" in line):
+                            attempt_tilt = True
+                            if "error_tilt_do_task" not in attempt_faults:
+                                attempt_faults.append("error_tilt_do_task")
+                        if any(k in low for k in _FAIL_MARKERS):
+                            loc_fail_event = True
+                        if "clean_cannot_arrive" in low:
+                            # 固件已明确报"区域不可达" -> 按固件判定,
+                            # 不再用位姿/距离去覆盖(用户 2026-12-04)
+                            failed_nav = "区域不可达(clean_cannot_arrive)"
+                            unreachable = True
+                            return failed_nav
+                    for ev in _fault_events_in(batch):
+                        if ev in _FAULT_EVENTS_IGNORE:
+                            # 测试自身暂停任务产生的状态事件, 不记录也不计数
+                            continue
+                        if ev not in row["robot_errors"]:
+                            row["robot_errors"].append(ev)
+                        details = row.setdefault("fault_details", [])
+                        if not any(d.get("event") == ev for d in details):
+                            details.append({"event": ev,
+                                            "name": event_name(ev) or ev})
+                            _log("[故障] 记录: %s(%s)"
+                                 % (event_name(ev) or ev, ev))
+                        if ev not in attempt_faults:
+                            attempt_faults.append(ev)
+                        if ev in _FATAL_FAULTS:
+                            fatal_fault = ev
+                        if "tilt" in ev:
+                            attempt_tilt = True
+                        if "location" in ev and ("fail" in ev or "error" in ev):
+                            loc_fail_event = True
+                    if loc_fail_event:
+                        # 已收到定位失败事件: 后续不管进入建图/回充/清扫都判失败
+                        loc_failed = True
+                        failed_nav = "定位失败(收到定位失败事件)"
+                    if status == "work_status_error":
+                        # 报错后先发"继续清扫"尝试恢复: 瞬时故障(如滚筒
+                        # 堵转保护)可能几秒内自行清除, 不必立刻重下发
+                        # (用户 2026-12-04)
+                        now = time.time()
+                        if error_first_ts is None:
+                            error_first_ts = now
+                        if now - error_first_ts < 10.0:
+                            if (not error_resume_sent
+                                    or now - error_resume_ts > 4.0):
+                                try:
+                                    st.post_event(
+                                        "/event/task_manager",
+                                        "app_sweeper_resume_clean_task", {})
+                                    error_resume_sent = True
+                                    error_resume_ts = now
+                                    _log("[故障] 已发继续清扫, 尝试恢复")
+                                except Exception:
+                                    pass
+                            # 继续观察, 不结束本次导航
+                        else:
+                            failed_nav = ("机器人报错(%s)"
+                                          % _status_label(status))
+                            # 只有状态没解析到具名事件时也要留故障记录
+                            # (倾斜等故障偶尔只在状态里出现, 用户 2026-12-04)
+                            if "work_status_error" not in row["robot_errors"]:
+                                row["robot_errors"].append("work_status_error")
+                                details = row.setdefault("fault_details", [])
+                                if not any(d.get("event") == "work_status_error"
+                                           for d in details):
+                                    details.append({
+                                        "event": "work_status_error",
+                                        "name": "机器人故障(状态)"})
+                                    _log("[故障] 记录: 机器人故障(状态)"
+                                         "(work_status_error)")
+                    elif status in ("work_status_explore_map",
+                                    "work_status_build_map"):
                         # 建图判定条件(用户 2026-11-30): 建图状态 + 地图ID已变
                         cur_map = _real_map_change(st, mapid, base_map_ids)
                         if cur_map and str(cur_map) != str(mapid):
                             map_rebuilt = True
                             failed_nav = ("定位失败(机器人重建地图, "
                                           "地图ID %s→%s)" % (mapid, cur_map))
-                            break
-                    if (time.time() - t0 > 20
-                            and status in IDLE_STATUSES):
+                    elif elapsed > 20 and status in IDLE_STATUSES:
                         # 导航没真正跑起来(休眠/被忽略), 别干等 5 分钟
                         failed_nav = "导航未启动(%s)" % _status_label(status)
-                        break
-                    if status in ("work_status_back_charge",
-                                  "work_status_back_charge_pause"):
-                        # 回充判定(用户 2026-11-30): 地图ID变化 + 回充状态
+                    elif (elapsed > 20
+                          and status in ("work_status_back_charge",
+                                         "work_status_back_charge_pause")):
+                        # 回充判定(用户 2026-11-30): 地图ID变化 + 回充状态。
+                        # 刚下发清扫时机器人可能还在桩上/回充态, 先给 20s
+                        # 下桩时间, 不能一看到 back_charge 就判失败
                         cur_map = _real_map_change(st, mapid, base_map_ids)
                         back_charge = True
                         if cur_map and str(cur_map) != str(mapid):
@@ -1467,36 +1791,67 @@ def run_relocation_test(ip, count=POINT_COUNT, pose_tol=POSE_TOL_M,
                                           % (mapid, cur_map))
                         else:
                             failed_nav = "机器人回充"
+                    return failed_nav
+
+                _log("[点 %d] 导航第 %d 次: 定点区域清扫 → (%d, %d)mm"
+                     % (idx + 1, attempt, tx, ty))
+                # 公共小区域划区清扫导航: move_area 到达事件 + 位姿精度;
+                # 重定位自己处理失败后的停机/回充, 这里不清空区域信息
+                nav_res = navigate_area_clean(
+                    st, svc, (tx / 1000.0, ty / 1000.0), _log, _stopped,
+                    timeout=float(nav_timeout), mcu=mcu,
+                    side_mm=NAV_SIDE_MM, step_gap_s=NAV_STEP_GAP_S,
+                    start_retries=3, monitor=_nav_monitor,
+                    clear_on_arrival=False, cleanup_on_failure=False)
+                arrived = bool(nav_res.get("arrived"))
+                last_log_ts = time.time()
+                if arrived:
+                    ndev = nav_res.get("deviation_m")
+                    row["arrive_dev"] = (round(ndev, 3)
+                                         if ndev is not None else None)
+                    npose = nav_res.get("pose")
+                    row["arrive_pose"] = (
+                        {"Result": True, "X": npose[0], "Y": npose[1]}
+                        if npose else dict(_pose_now()))
+                elif nav_res.get("reason"):
+                    failed_nav = nav_res["reason"]
+                if not arrived and not failed_nav:
+                    # 已取消导航超时; 无原因返回只可能是被外部中止
+                    failed_nav = "导航未完成"
+                if not arrived and failed_nav == "区域清扫任务下发失败":
+                    # 下发全失败一般是 APOS 会话失效(长跑后偶发),
+                    # 重连后重试, 否则后面所有点都会失败
+                    if _restart_stream():
+                        _log("[点 %d] 清扫命令下发失败, 已重连 APOS 流"
+                             % (idx + 1))
+                        # 会话失效时暂停态也可能清不掉, 重连后再收一次
+                        _stop_clean_idle(st, svc, 15.0, _stopped)
+                if attempt_faults:
+                    from core.apos import faults as _faults
+                    names = "、".join(
+                        "%s(%s)" % (_faults.EVENT_NAMES.get(e, e), e)
+                        for e in attempt_faults)
+                    fault_streak += 1
+                    _log("[故障] 连续第 %d 次触发: %s"
+                         % (fault_streak, names))
+                    if fault_streak >= 3:
+                        row["result"] = "失败"
+                        row["reason"] = ("连续3次故障(%s), 需人工检查"
+                                         "扫地机状态" % names)
+                        _log("[停止] %s" % row["reason"])
+                        _emit({"kind": "point", "index": idx,
+                               "row": dict(row)})
+                        result["end_reason"] = row["reason"]
+                        fault_abort = True
                         break
-                    batch = ([ln for _t, ln in mcu.log_since(last_log_ts)]
-                             if mcu else [])
-                    for line in batch:
-                        low = line.lower()
-                        if ("error_tilt_do_task" in low
-                                or "请勿倾斜面上启动事件" in line):
-                            attempt_tilt = True
-                        if any(k in low for k in _FAIL_MARKERS):
-                            loc_fail_event = True
-                        if "clean_cannot_arrive" in low:
-                            failed_nav = "区域不可达(clean_cannot_arrive)"
-                            unreachable = True
-                            break
-                    for ev in _fault_events_in(batch):
-                        if ev not in row["robot_errors"]:
-                            row["robot_errors"].append(ev)
-                        if ev in _FATAL_FAULTS:
-                            fatal_fault = ev
-                        if "tilt" in ev:
-                            attempt_tilt = True
-                        if "location" in ev and ("fail" in ev or "error" in ev):
-                            loc_fail_event = True
-                    last_log_ts = time.time()
-                    if loc_fail_event:
-                        # 已收到定位失败事件: 后续不管进入建图/回充/清扫都判失败
-                        loc_failed = True
-                        failed_nav = "定位失败(收到定位失败事件)"
-                    if failed_nav:
-                        break
+                    # 未满 3 次: 停掉当前任务后重试同一点
+                    try:
+                        svc.stop_clean()
+                    except Exception:
+                        pass
+                    _wait_idle(st, 15.0, _stopped)
+                    continue
+                fault_streak = 0
                 # 导航结束先停掉 move_target 节点, 再决定是否重试。
                 try:
                     st.post_event("/event/move_manager", "navigator_stop",
@@ -1504,42 +1859,9 @@ def run_relocation_test(ip, count=POINT_COUNT, pose_tol=POSE_TOL_M,
                 except Exception:
                     pass
                 if arrived:
-                    # 到点后再开始清扫: 后续仍沿用「等 zigzag → 清扫 10 秒
-                    # → 保存/重载地图」的原流程。
-                    task_ok = False
-                    _area_ok = _start_ok = False
-                    for _try in range(3):
-                        _area_ok = svc.set_area_info([point_area_entry(
-                            (tx, ty), side=POINT_SIDE_MM, count=1)])
-                        time.sleep(0.8)
-                        _start_ok = svc.start_area_clean([9001])
-                        task_ok = bool(_area_ok and _start_ok)
-                        if task_ok:
-                            break
-                        _log("[点 %d] 到点后清扫下发失败(区域 %s/启动 %s), 重试 %d/3"
-                             % (idx + 1, _area_ok, _start_ok, _try + 1))
-                        time.sleep(2)
-                    if not task_ok and _restart_stream():
-                        # 下发全 -1 多为 APOS 推送会话失效, 重连后再试一次
-                        _log("[点 %d] 清扫下发失败, 已重连 APOS 流, 重试"
-                             % (idx + 1))
-                        for _try in range(3):
-                            _area_ok = svc.set_area_info([point_area_entry(
-                                (tx, ty), side=POINT_SIDE_MM, count=1)])
-                            time.sleep(0.8)
-                            _start_ok = svc.start_area_clean([9001])
-                            task_ok = bool(_area_ok and _start_ok)
-                            if task_ok:
-                                break
-                            time.sleep(2)
-                    if task_ok:
-                        break
-                    arrived = False
-                    failed_nav = "到点后清扫任务下发失败"
-                    _log("[点 %d] 导航第 %d 次失败：%s"
-                         % (idx + 1, attempt, failed_nav))
-                    _stop_clean_idle(st, svc, 15.0, _stopped)
-                    continue
+                    # 导航本身就是定点区域清扫, 到点后清扫已在进行, 直接进入
+                    # “等 zigzag → 清扫 10 秒 → 保存/重载地图”的后续流程
+                    break
                 if _status(st) not in ("work_status_back_charge",
                                        "work_status_back_charge_pause"):
                     # 已经在低电回充时不要停它, 否则会把回充流程打断
@@ -1579,6 +1901,9 @@ def run_relocation_test(ip, count=POINT_COUNT, pose_tol=POSE_TOL_M,
                     break
                 if loc_failed:
                     break
+            if fault_abort:
+                # 连续 3 次故障已写报告并结束整轮测试
+                break
             if fatal_fault:
                 from core.apos import faults as _faults
                 row["result"] = "失败"
@@ -1623,11 +1948,33 @@ def run_relocation_test(ip, count=POINT_COUNT, pose_tol=POSE_TOL_M,
                 continue
             if unreachable:
                 # 区域不可达: 自动换一个未用过的点位重测, 地图标记同步更新
+                _note_unreachable(tx, ty)
                 _log("[点 %d] 设备报区域不可达，自动换点位" % (idx + 1))
-                _swap_point(idx, row)
+                _swap_point(idx, row, need_cleanup=True)
                 continue
             if not arrived:
                 if back_charge:
+                    pct = _battery_pct(st)
+                    low = (pct is not None and pct <= 20.0)
+                    if low and not back_charge_locfail:
+                        # 设备自动低电回充打断本点(用户 2026-12-04):
+                        # 等充到 50% 后**重测当前点**, 不消耗点位配额。
+                        _log("[电量] %.0f%% 低电回充, 等待充到 50%% 后重测本点"
+                             % pct)
+                        _emit({"kind": "status",
+                               "text": "第 %d 点低电回充, 等充电后重测"
+                                       % (idx + 1)})
+                        _wait_charge(st, svc, 50.0, log=_log,
+                                     stopped=_stopped, logged_pct=pct)
+                        # 本行是"中断"不是结果, 从结果里移除, 同一序号重跑
+                        if (result.get("points")
+                                and result["points"][-1] is row):
+                            result["points"].pop()
+                        if _stopped():
+                            result["end_reason"] = "用户停止"
+                            break
+                        time.sleep(float(GAP_S))
+                        continue
                     # 三条件满足 -> 判定位失败; 否则只记录机器人回充并跳过该点
                     row["result"] = "失败" if back_charge_locfail else "跳过"
                     row["reason"] = failed_nav or "机器人回充"
@@ -1638,56 +1985,34 @@ def run_relocation_test(ip, count=POINT_COUNT, pose_tol=POSE_TOL_M,
                             for e in row["robot_errors"])
                     _log("[点 %d] %s" % (idx + 1, row["reason"]))
                     _emit({"kind": "point", "index": idx, "row": dict(row)})
-                    pct = _battery_pct(st)
-                    low = (pct is not None and pct <= 20.0)
-                    if low and not back_charge_locfail:
-                        # 设备自动低电回充: 让它充, 到 50% 再继续
-                        _log("[电量] %.0f%% 低电回充, 等待充到 50%% 再继续"
-                             % pct)
-                        _wait_charge(st, svc, 50.0, log=_log,
-                                     stopped=_stopped)
-                    else:
-                        # 不是低电回充: 取消回充, 恢复原图后继续
-                        _stop_clean_idle(st, svc, 20.0, _stopped)
-                        _load_map(st, bkmap, mapid, _log)
-                        _wait_idle(st, 10.0, _stopped)
+                    # 不是低电回充: 取消回充, 恢复原图后继续
+                    _stop_clean_idle(st, svc, 20.0, _stopped)
+                    _load_map(st, bkmap, mapid, _log)
+                    _wait_idle(st, 10.0, _stopped)
                     time.sleep(float(GAP_S))
                     idx += 1
                     continue
-                # 连续 nav_retries 次到点失败 = 区域不可达, 自动换点重测
+                # 连续 nav_retries 次到点失败 = 区域不可达, 自动换点重测;
+                # 房间不可达计数只算"区域不可达"和"机器人报错", 导航超时
+                # 是我方等待上限, 不代表区域真不可达(用户 2026-12-04)
+                if ("区域不可达" in failed_nav
+                        or "机器人报错" in failed_nav):
+                    _note_unreachable(tx, ty)
                 _log("[点 %d] 导航失败 %d 次, 自动换点位重测(%s)"
                      % (idx + 1, row["attempts"],
                         failed_nav or "导航超时"))
-                _swap_point(idx, row)
+                _swap_point(idx, row, need_cleanup=True)
                 continue
             _log("[点 %d] 已到达(偏差 %.2fm)"
                  % (idx + 1, row.get("arrive_dev") or 0.0))
-            row["start_time"] = time.strftime("%H:%M:%S")
+            # 该房间可达: 清零"连续不可达"计数
+            _room_ok = room_id_at(map_data, tx, ty)
+            if _room_ok:
+                room_fail_streak.pop(_room_ok, None)
 
-            # ── 2) 等真正进入清扫路径(转场不计时), 再清扫 10 秒后暂停 ──
-            clean_wait0 = time.time()
-            cleaning_started = False
-            while time.time() - clean_wait0 < 60 and not _stopped():
-                if mcu is not None:
-                    batch = [ln for _t, ln in mcu.log_since(last_log_ts)]
-                    for ev in _fault_events_in(batch):
-                        if ev in _FATAL_FAULTS:
-                            fatal_fault = ev
-                    for ln in batch:
-                        low = ln.lower()
-                        if ("enter zigzag path type" in low
-                                or "motion_path_follow_zigzag" in low):
-                            cleaning_started = True
-                            break
-                last_log_ts = time.time()
-                if cleaning_started or fatal_fault:
-                    break
-                time.sleep(0.5)
-            _log("[点 %d] %s，清扫 %d 秒后暂停"
-                 % (idx + 1,
-                    "已进入清扫路径" if cleaning_started else "等清扫路径超时",
-                    CLEAN_SETTLE_S))
-            time.sleep(float(CLEAN_SETTLE_S))
+            # 到点判定已包含"进入清扫路径"兜底, 不再单独等清扫/清扫10秒;
+            # 到点后直接暂停, 避免机器人在等待期间走远(用户 2026-12-04)
+            _log("[点 %d] 已到达, 直接暂停并保存地图" % (idx + 1))
             if fatal_fault:
                 from core.apos import faults as _faults
                 row["result"] = "失败"
@@ -1781,7 +2106,7 @@ def run_relocation_test(ip, count=POINT_COUNT, pose_tol=POSE_TOL_M,
             task_ok = False
             for _try in range(3):
                 _area_ok = svc.set_area_info([point_area_entry(
-                    (tx, ty), side=POINT_SIDE_MM, count=1)])
+                    (tx, ty), side=RESUME_SIDE_MM, count=1)])
                 time.sleep(0.8)
                 _start_ok = svc.start_area_clean([9001])
                 task_ok = bool(_area_ok and _start_ok)
@@ -1795,7 +2120,7 @@ def run_relocation_test(ip, count=POINT_COUNT, pose_tol=POSE_TOL_M,
                      % (idx + 1))
                 for _try in range(3):
                     _area_ok = svc.set_area_info([point_area_entry(
-                        (tx, ty), side=POINT_SIDE_MM, count=1)])
+                        (tx, ty), side=RESUME_SIDE_MM, count=1)])
                     time.sleep(0.8)
                     _start_ok = svc.start_area_clean([9001])
                     task_ok = bool(_area_ok and _start_ok)
@@ -1815,23 +2140,93 @@ def run_relocation_test(ip, count=POINT_COUNT, pose_tol=POSE_TOL_M,
                       "reason": "", "evidence": []}
             pose_after = {}
             pose_at_reloc = {}
+            return_pose = {}
             resume_pose = {}
             reloc_ts = None
+            first_success_ts = None
             match_ts = None          # 匹配成功的时刻(截断定位移动距离)
             resume_start_ts = None
             started = False
             clean_path_seen = False
+            area_node_done = False     # 重定位后 move_area 导航到点完成
+            area_node_logged = False
+            arrive_event_seen = False  # 重定位后收到"到达目标区域"事件
+            arrive_event_logged = False
+            clean_finish_seen = False  # 重定位后清扫完成事件(小区域可能很快)
+            last_node_name = ""
+            pending_node_done = False
+            pending_node_ts = 0.0
+            temp_map_logged = False
+            temp_unreach_logged = False
             unreachable = False
             max_move = 0.0
             moved_samples = 0
             loc_fail_event = False
             fatal_fault = ""
+            last_diag_ts = 0.0
+            diag_abnormal = ""     # 上一次诊断是否异常(只在状态变化时打印)
+            orig_back_logged = False
             while not _stopped():
                 time.sleep(0.8)
                 lines = []
                 if mcu is not None:
                     lines = [ln for _ts, ln in mcu.log_since(last_log_ts)]
                 last_log_ts = time.time()
+                try:
+                    cur_map = str(_active_map_id(st) or "")
+                except Exception:
+                    cur_map = ""
+                on_orig = (not mapid) or (cur_map == str(mapid))
+                if not on_orig and not temp_map_logged:
+                    temp_map_logged = True
+                    _log("[点 %d] 重定位中切到临时地图 %s, 等回到原图 %s 再判定"
+                         % (idx + 1, cur_map or "?", mapid))
+                # 诊断: 位姿/地图是否同步(排查"位姿跳到别的房间")
+                if on_orig and temp_map_logged and not orig_back_logged:
+                    orig_back_logged = True
+                    _dp = _pose_now()
+                    _dd = (pose_deviation_m(_dp, (tx, ty))
+                           if _pose_valid_for(_dp, (tx, ty)) else None)
+                    _log("[点 %d] 重定位诊断: 已回原图 %s, 当前位姿=%s, "
+                         "偏差=%s" % (
+                             idx + 1, cur_map or "?",
+                             ("(%.2f, %.2f)" % (_dp["X"], _dp["Y"]))
+                             if _dd is not None else "?",
+                             ("%.2fm" % _dd) if _dd is not None else "?"))
+                _diag_now = time.time()
+                # 诊断只在位姿异常(读不到/复位/原图下跑偏)或状态变化时打印,
+                # 不做固定周期刷屏(用户 2026-12-04); 每 5 秒检查一次即可。
+                if _diag_now - last_diag_ts >= 5.0:
+                    last_diag_ts = _diag_now
+                    _dp = _pose_now()
+                    _pose_ok = _pose_valid_for(_dp, (tx, ty))
+                    _dd = (pose_deviation_m(_dp, (tx, ty))
+                           if _pose_ok else None)
+                    _abn = ""
+                    if on_orig:
+                        if not _pose_ok:
+                            _abn = "位姿不可用/跳到原点"
+                        elif _dd is not None and _dd > 3.0:
+                            _abn = "原图位姿偏离目标 %.1fm" % _dd
+                    if _abn != diag_abnormal:
+                        _pos = (("(%.2f, %.2f)" % (_dp["X"], _dp["Y"]))
+                                if _pose_ok else "?")
+                        _dev = ("%.2fm" % _dd) if _dd is not None else "?"
+                        if _abn:
+                            _log("[点 %d] 重定位异常: %s, 地图=%s(%s) 位姿=%s "
+                                 "偏差=%s 匹配=%s task_done=%s 清扫路径=%s"
+                                 % (idx + 1, _abn, cur_map or "?",
+                                    "原图" if on_orig else "临时图", _pos,
+                                    _dev, parsed.get("match_pct"),
+                                    bool(parsed.get("task_done")),
+                                    clean_path_seen))
+                        else:
+                            _log("[点 %d] 重定位诊断: 位姿恢复正常, 地图=%s(%s) "
+                                 "位姿=%s 偏差=%s" % (
+                                     idx + 1, cur_map or "?",
+                                     "原图" if on_orig else "临时图",
+                                     _pos, _dev))
+                        diag_abnormal = _abn
                 if lines:
                     parse_relocation_logs(lines, parsed)
                     for ln in lines:
@@ -1844,10 +2239,58 @@ def run_relocation_test(ip, count=POINT_COUNT, pose_tol=POSE_TOL_M,
                         if ("enter zigzag path type" in low
                                 or "motion_path_follow_zigzag" in low):
                             clean_path_seen = True
+                        if any(k in low for k in (
+                                "clean_finish", "point_clean_finish",
+                                "cur_point_clean_finish",
+                                "area_clean_finish")):
+                            clean_finish_seen = True
+                        # 与导航到点阶段一致: navigator_arrive_target_area
+                        # 是"回到目标区域"的主事件(2026-12-04)
+                        if "navigator_arrive_target_area" in low and on_orig:
+                            arrive_event_seen = True
+                            if not arrive_event_logged:
+                                arrive_event_logged = True
+                                _log("[点 %d] 收到到达目标区域事件"
+                                     "(重定位后回位)" % (idx + 1))
+                        # navigator_node_done 本身不代表已回目标点: 重定位
+                        # 节点(move_location)完成时机器可能还没回去清扫。
+                        # 只有 move_area 导航到点完成才算"回目标点"。
+                        m_node = re.search(
+                            r'"node_name"\s*:\s*"([^"]+)"', ln)
+                        if m_node:
+                            last_node_name = m_node.group(1)
+                            if pending_node_done:
+                                if last_node_name == "move_area":
+                                    area_node_done = True
+                                pending_node_done = False
+                        if "navigator_node_done" in low:
+                            pending_node_done = True
+                            pending_node_ts = time.time()
+                            if "move_area" in low:
+                                area_node_done = True
+                                pending_node_done = False
+                        if area_node_done and not area_node_logged:
+                            area_node_logged = True
+                            _log("[点 %d] 已回到目标区域清扫(move_area 完成)"
+                                 % (idx + 1))
                         if "clean_cannot_arrive" in low:
-                            unreachable = True
-                            parsed["reason"] = "区域不可达(clean_cannot_arrive)"
+                            # 临时地图阶段的不可达不采纳(它是在临时图里
+                            # 规划原图坐标点); 回到原图后固件报不可达,
+                            # 就按固件判定, 不再用位姿/距离覆盖.
+                            if on_orig:
+                                unreachable = True
+                                parsed["reason"] = (
+                                    "区域不可达(clean_cannot_arrive)")
+                            elif not temp_unreach_logged:
+                                temp_unreach_logged = True
+                                _log("[点 %d] 临时地图阶段报区域不可达, "
+                                     "忽略, 继续等回原图" % (idx + 1))
+                    if (pending_node_done
+                            and time.time() - pending_node_ts > 2.0):
+                        pending_node_done = False
                     for ev in _fault_events_in(lines):
+                        if ev in _FAULT_EVENTS_IGNORE:
+                            continue
                         if ev not in row["robot_errors"]:
                             row["robot_errors"].append(ev)
                         if ev in _FATAL_FAULTS:
@@ -1892,28 +2335,83 @@ def run_relocation_test(ip, count=POINT_COUNT, pose_tol=POSE_TOL_M,
                 if parsed.get("failed"):
                     break
                 if ((parsed.get("success") or parsed.get("finished"))
-                        and reloc_ts is None):
+                        and first_success_ts is None):
+                    first_success_ts = time.time()
+                if ((parsed.get("success") or parsed.get("finished"))
+                        and reloc_ts is None and on_orig):
                     reloc_ts = time.time()
-                    pose_at_reloc = dict(parsed.get("pose")
-                                         or pose_after or {})
-                # 重定位成功后要求机器人重新进入清扫路径(zigzag), 并实际
-                # 清扫 CLEAN_SETTLE_S 秒(不含转场)再判定/清除任务。
-                if reloc_ts is not None and clean_path_seen:
-                    if resume_start_ts is None:
-                        resume_start_ts = time.time()
-                        resume_pose = _pose_now() or pose_after
-                    if time.time() - resume_start_ts >= float(CLEAN_SETTLE_S):
+                    _sp = _pose_now()
+                    _sd = (pose_deviation_m(_sp, (tx, ty))
+                           if _pose_valid_for(_sp, (tx, ty)) else None)
+                    _log("[点 %d] 重定位成功标记: 地图=%s 位姿=%s 偏差=%s"
+                         % (idx + 1, cur_map or "?",
+                            ("(%.2f, %.2f)" % (_sp["X"], _sp["Y"]))
+                            if _sd is not None else "?",
+                            ("%.2fm" % _sd) if _sd is not None else "?"))
+                    pp = parsed.get("pose")
+                    if not _pose_valid_for(pp, (tx, ty)):
+                        pp = _pose_now()
+                    # 重定位成功瞬间位姿可能还在跳变/复位, 连续两次有效
+                    # 读数差 <5cm 才采纳(最多等 5s), 避免拿瞬时位姿判精度
+                    last = pp if _pose_valid_for(pp, (tx, ty)) else None
+                    stable = 0
+                    end = time.time() + 5.0
+                    while last is not None and time.time() < end \
+                            and not _stopped():
+                        p2 = _pose_now()
+                        if _pose_valid_for(p2, (tx, ty)):
+                            d = pose_distance_m(p2, last)
+                            if d is not None and d < 0.05:
+                                stable += 1
+                                last = p2
+                                if stable >= 1:
+                                    break
+                            else:
+                                stable = 0
+                                last = p2
+                        time.sleep(0.5)
+                    if last is not None and _pose_valid_for(last, (tx, ty)):
+                        pose_after = dict(last)
+                        pose_at_reloc = dict(last)
+                    else:
+                        # 没有有效位姿时保留到点/参考位姿, 避免按 (0,0) 误判
+                        pose_at_reloc = dict(pose_after or {})
+                    # 注意: SVM 匹配成功不等于重定位任务结束, 继续等
+                    # task_done/恢复清扫, 避免机器还在重定位就被变空闲
+
+                # 重定位成功后必须看到机器人真正回到目标区域( move_area
+                # 导航到点完成 / 进入 zigzag 清扫 / 清扫完成 ), 并且位姿
+                # 回到目标附近; navigator_node_done 里的重定位节点完成
+                # 不算(那只是定位结束, 机器还没回目标点清扫)。
+                # 临时地图的定位结果同样不参与判定(用户 2026-12-04)
+                if reloc_ts is not None and on_orig and (
+                        arrive_event_seen or area_node_done
+                        or clean_path_seen or clean_finish_seen):
+                    _pp = _pose_now()
+                    _d = pose_deviation_m(_pp, (tx, ty)) \
+                        if _pose_valid_for(_pp, (tx, ty)) else None
+                    if _d is not None and _d <= 0.6:
+                        # 最终位姿应取"回到目标区域之后"的实时位姿, 不能
+                        # 用重定位成功那一刻的日志位姿(那还没走回目标点)
+                        return_pose = dict(_pp)
+                        _sig = ("move_area完成" if area_node_done else
+                                "进入清扫路径" if clean_path_seen else
+                                "清扫完成")
+                        _log("[点 %d] 已回目标区域(%s), 实时位姿偏差 %.2fm"
+                             % (idx + 1, _sig, _d))
                         break
-                if (reloc_ts is not None and resume_start_ts is None
-                        and time.time() - reloc_ts > RESUME_TIMEOUT_S):
+                if RESUME_TIMEOUT_S > 0 and reloc_ts is not None \
+                        and time.time() - reloc_ts > RESUME_TIMEOUT_S:
+                    break
+                if RESUME_TIMEOUT_S > 0 and first_success_ts is not None \
+                        and time.time() - first_success_ts > RESUME_TIMEOUT_S:
                     break
                 p = _pose_now()
-                if p:
+                if on_orig and _pose_valid_for(p, (tx, ty)):
                     pose_after = p
                     # 只统计重定位阶段的位移; 匹配成功后的回位/去目标点转场
                     # 以及之后 10 秒清扫的 zigzag 移动都不能算进来。
-                    if (match_ts is None and reloc_ts is None
-                            and _pose_usable(p)):
+                    if match_ts is None and reloc_ts is None:
                         moved_samples += 1
                         d = pose_distance_m(p, ref_pose)
                         if d is not None and d > max_move:
@@ -1948,22 +2446,57 @@ def run_relocation_test(ip, count=POINT_COUNT, pose_tol=POSE_TOL_M,
                     if _status(st) in IDLE_STATUSES:
                         parsed["reason"] = "重定位未启动"
                         break
-            # 重定位成功瞬间的位姿(探索位移按它算), 不是等清扫路径后的位姿
-            if pose_at_reloc:
+            # 重定位任务结束后选位姿:
+            # - 已等到机器回目标区域(return_pose): 用回来后的实时位姿,
+            #   这才是"重定位后回到目标点清扫"的真实位置;
+            # - 未回位: 原地定位用日志 global_pose, 探索定位用成功瞬间
+            #   位姿(探索过程会主动走远)。
+            cur = _pose_now()
+            log_pose = parsed.get("pose")
+            arrive = row.get("arrive_pose") or ref_pose
+
+            def _near_arrive(p):
+                if not _pose_valid_for(p, (tx, ty)) or not arrive:
+                    return False
+                d = pose_distance_m(p, arrive)
+                return d is not None and d <= 2.0
+
+            if _pose_valid_for(return_pose, (tx, ty)):
+                # 已经等到机器回到目标区域: 用回来后的实时位姿判精度。
+                # 重定位成功瞬间的 global_pose 是"回目标点之前"的位姿,
+                # 会多算上回位距离(实测多 0.2m, 2026-12-04)。
+                pose_after = dict(return_pose)
+            elif parsed.get("method") == "探索定位" \
+                    and _pose_valid_for(pose_at_reloc, (tx, ty)):
+                pose_after = dict(pose_at_reloc)
+            elif _near_arrive(log_pose):
+                pose_after = dict(log_pose)
+            elif _near_arrive(cur):
+                pose_after = cur
+            elif _near_arrive(pose_at_reloc):
                 pose_after = dict(pose_at_reloc)
             else:
-                log_pose = parsed.get("pose")
-                if log_pose:
-                    pose_after = dict(log_pose)
+                log_pose2 = parsed.get("pose")
+                if _pose_valid_for(log_pose2, (tx, ty)):
+                    pose_after = dict(log_pose2)
+                elif _pose_valid_for(cur, (tx, ty)):
+                    pose_after = cur
                 else:
                     if not _stopped():
                         time.sleep(1.5)
                     current = _pose_now()
-                    if current:
+                    if _pose_valid_for(current, (tx, ty)):
                         pose_after = current
+            if not _pose_valid_for(pose_after, (tx, ty)):
+                # 全程只读到复位位姿时, 用到点/参考位姿兜底, 避免 (0,0)
+                # 被算成 10m+ 偏差误判
+                pose_after = dict(ref_pose or row.get("arrive_pose") or {})
+                pose_after.setdefault("Result", True)
             # 重新进入清扫路径时的位姿: 校验是否回到目标区域清扫
             if clean_path_seen and not _stopped():
-                resume_pose = _pose_now() or pose_after
+                _rp = _pose_now()
+                resume_pose = (_rp if _pose_valid_for(_rp, (tx, ty))
+                               else pose_after)
             resume_dev = (pose_deviation_m(resume_pose, (tx, ty))
                           if resume_pose else None)
             row["resume_path"] = bool(clean_path_seen)
@@ -1996,9 +2529,6 @@ def run_relocation_test(ip, count=POINT_COUNT, pose_tol=POSE_TOL_M,
                 max_move if moved_samples else None)
             row["match_pct"] = parsed.get("match_pct")
             row["pose_after"] = pose_after or None
-            # 定位成功时的位姿与导航目标点的偏移(用户 2026-12-02)
-            row["nav_offset"] = (round(pose_deviation_m(pose_after, (tx, ty)), 3)
-                                 if pose_after else None)
             # 重定位后校验地图是否还是原图: 有的机器人定位失败会重建地图再清扫
             try:
                 cur_id = _active_map_id(st)
@@ -2015,18 +2545,37 @@ def run_relocation_test(ip, count=POINT_COUNT, pose_tol=POSE_TOL_M,
                                            == orig_fp)
             except Exception:
                 row["map_same"] = None
-            # 到点导航已把机器人送到目标点(≤0.25m), 重定位成功位姿直接与
-            # 导航目标点比较, 用界面「位姿容差」判精度; 探索定位仍按固件
-            # 结果判(定位期间会主动走远, 终点偏移不能当精度)。
+            # 诊断: 把参与判定的各方位姿打出来, 便于区分"复位值/错误房间/
+            # 单位换算"导致的偏差
+            try:
+                _log("[重定位] 位姿明细: parsed=%s at_reloc=%s final=(%.2f, %.2f) "
+                     "target=(%.2f, %.2f) arrive=%s"
+                     % (parsed.get("pose"), pose_at_reloc,
+                        float(pose_after.get("X") or 0),
+                        float(pose_after.get("Y") or 0),
+                        tx / 1000.0, ty / 1000.0,
+                        row.get("arrive_pose")))
+            except Exception:
+                pass
+            # 最终判定: 回到清扫区域后的位姿 vs 重定位前暂停点位姿的距离
+            # ≤0.3m(用户 2026-12-04)。暂停点才是机器人真实到达的位置,
+            # 这样衡量的是重定位本身的准确度, 不掺杂导航到点误差。
+            # 暂停点位姿读不到时, 退回目标点距离判定。
+            pause_pose = row.get("arrive_pose")
+            if _pose_usable(pause_pose):
+                judge_ref = {"Result": True,
+                             "X": float(pause_pose["X"]),
+                             "Y": float(pause_pose["Y"])}
+                judge_basis = "暂停点"
+            else:
+                judge_ref = (tx, ty)
+                judge_basis = "目标点"
+                _log("[点 %d] 暂停点位姿缺失, 判定基准退回目标点"
+                     % (idx + 1))
             verdict = judge_relocation(
-                parsed, pose_after, (tx, ty), pose_tol,
-                explored_m=(max_move if moved_samples else None))
-            if verdict["success"]:
-                ok_resume, resume_reason = judge_cleaning_resume(
-                    row.get("resume_path"), row.get("resume_dev"))
-                if not ok_resume:
-                    verdict["success"] = False
-                    verdict["reason"] = resume_reason
+                parsed, pose_after, judge_ref, 0.3, explored_m=None)
+            # 重定位成功即通过; 不再要求机器人续扫/进入 zigzag
+            # (用户在成功后会立即结束当前清扫任务再走下一点)
             if verdict["success"] and row.get("map_same") is False:
                 verdict["success"] = False
                 verdict["reason"] = (
@@ -2047,23 +2596,41 @@ def run_relocation_test(ip, count=POINT_COUNT, pose_tol=POSE_TOL_M,
                 row["reason"] = (row["reason"] or "定位失败") + \
                     "；机器人报错: " + "、".join(
                         faults.EVENT_NAMES.get(e, e) for e in row["robot_errors"])
-            _log("[点 %d] %s：方式=%s 匹配率=%s 偏差=%s 导航点偏移=%s 定位用时=%s %s"
-                 % (idx + 1, row["result"], row["method"],
+            _log("[点 %d] %s：方式=%s 基准=%s 匹配率=%s 偏差=%s "
+                 "定位用时=%s %s"
+                 % (idx + 1, row["result"], row["method"], judge_basis,
                     row["match_pct"], row["deviation"],
-                    ("%.2fm" % row["nav_offset"])
-                    if row.get("nav_offset") is not None else "—",
                     ("%.1fs" % row["elapsed"])
                     if row.get("elapsed") is not None else "—",
                     row["reason"]))
             _emit({"kind": "point", "index": idx, "row": dict(row)})
 
-            # 定位失败: 暂停机器 -> 重新加载旧地图 -> 再走下一点
+            if verdict["success"]:
+                # 立即结束当前清扫任务, 防止它清扫完自动回充。
+                # 不能 pause 后立刻 svc.stop_clean: 推送状态可能还没更新成
+                # pause, 会发成运行态事件(app_sweeper_stop_clean), 任务
+                # 停在暂停态停不掉(2026-12-04 点 17→18 实测)。
+                _log("[点 %d] 重定位成功, 结束当前清扫任务"
+                     % (idx + 1))
+                if not _stop_clean_idle(st, svc, 20.0, _stopped):
+                    _log("[点 %d] 清扫任务未停下, 重连 APOS 后重试"
+                         % (idx + 1))
+                    if _restart_stream():
+                        _stop_clean_idle(st, svc, 20.0, _stopped)
+
+            # 定位失败也要立即停止当前清扫任务, 不能让它继续清扫后回充
             if not verdict["success"]:
                 _log("[恢复] 本点定位失败, 停任务并重新加载旧地图…")
+                if not _stop_clean_idle(st, svc, 20.0, _stopped):
+                    _log("[点 %d] 清扫任务未停下, 重连 APOS 后重试"
+                         % (idx + 1))
+                    if _restart_stream():
+                        _stop_clean_idle(st, svc, 20.0, _stopped)
                 pct = _battery_pct(st)
                 if pct is not None and pct <= 20.0:
                     _log("[电量] %.0f%% 低电, 等待充到 50%% 再继续" % pct)
-                    _wait_charge(st, svc, 50.0, log=_log, stopped=_stopped)
+                    _wait_charge(st, svc, 50.0, log=_log, stopped=_stopped,
+                                 logged_pct=pct)
                 if _stop_clean_idle(st, svc, 20.0, _stopped):
                     _load_map(st, save_path, mapid, _log)
 
@@ -2193,49 +2760,15 @@ def _wait_idle(st, timeout, stopped=None, interval=1.0):
 
 
 def _battery_pct(st):
-    try:
-        v = st.values().get("/BatteryBattery/BatteryLevel")
-        return float(v)
-    except Exception:
-        return None
+    """电量百分比; 读不到返回 None(公共实现见 core.charge_guard)."""
+    return _guard_battery_pct(st)
 
 
 def _wait_charge(st, svc, min_pct=50.0, timeout=4 * 3600,
-                 log=None, stopped=None):
-    """设备自动低电回充时, 等电量到 min_pct(默认 50%)再继续测试。
-
-    用户 2026-11-30: 只有设备自己触发低电回充才等充电; 不是低电的话
-    不需要主动把机器人送回充电。这里**不主动发回充命令**。
-    """
-    end = time.time() + float(timeout)
-    last_log = 0.0
-    while time.time() < end:
-        if stopped is not None and stopped():
-            return False
-        pct = _battery_pct(st)
-        if pct is not None and pct >= float(min_pct):
-            if log:
-                log("[电量] 已到 %.0f%%, 继续测试" % pct)
-            return True
-        # 低电(<20%)但机器人已空闲(回充被打断): 恢复回充
-        if (pct is not None and pct < 20.0
-                and _status(st) == "work_status_idle"):
-            try:
-                svc.start_find_charger()
-            except Exception:
-                pass
-            if log and time.time() - last_log > 120:
-                log("[电量] 当前 %.0f%% 且空闲, 已重新发起回充" % pct)
-                last_log = time.time()
-            time.sleep(30)
-            continue
-        if log and time.time() - last_log > 120:
-            log("[电量] 当前 %s%%, 回充等待到 %.0f%%…"
-                % (("%.0f" % pct) if pct is not None else "?",
-                   float(min_pct)))
-            last_log = time.time()
-        time.sleep(30)
-    return False
+                 log=None, stopped=None, logged_pct=None):
+    """设备自动低电回充时等电量到 min_pct(公共实现见 core.charge_guard)."""
+    return wait_charge_to(st, svc=svc, min_pct=min_pct, timeout_s=timeout,
+                          log=log, stopped=stopped, logged_pct=logged_pct)
 
 
 def _wait_dock_done(st, timeout=600.0, log=None):
@@ -2295,6 +2828,31 @@ def _stop_clean_idle(st, svc, timeout=30.0, stopped=None):
         status = _status(st)
     except Exception:
         pass
+    if "pause" in status and "back_charge" not in status:
+        # 实测: pause_clean_task 后直接 stop_clean 不会退出暂停态,
+        # 必须先恢复清扫任务再发停止事件(用户 2026-12-04)
+        try:
+            st.post_event("/event/task_manager",
+                          "app_sweeper_resume_clean_task", {})
+        except Exception:
+            pass
+        time.sleep(2)
+        try:
+            status = _status(st)
+        except Exception:
+            pass
+    if "error" in status:
+        # 故障态先发"继续清扫"尝试恢复, 再谈停止(用户 2026-12-04)
+        try:
+            st.post_event("/event/task_manager",
+                          "app_sweeper_resume_clean_task", {})
+        except Exception:
+            pass
+        time.sleep(2)
+        try:
+            status = _status(st)
+        except Exception:
+            pass
     if "back_charge" in status:
         # 先终止回充流程, 再谈清任务
         events = ("stop_find_charger", "stop_all_nodes", "stop_clean",
@@ -2354,7 +2912,10 @@ def render_report(result):
     lines.append("| 设备 SN | %s |" % (result.get("sn") or "—"))
     lines.append("| 固件版本 | %s |" % (result.get("firmware") or "—"))
     lines.append("| 测试点数 | %s |" % result.get("points_total", ""))
-    lines.append("| 导航超时 | %s 秒 |" % result.get("nav_timeout", ""))
+    _nt = result.get("nav_timeout")
+    lines.append("| 导航超时 | %s |"
+                 % ("不限(仅设备报不可达中止)" if not _nt
+                    else "%s 秒" % _nt))
     lines.append("| 导航重试 | %s 次 |" % result.get("nav_retries", ""))
     lines.append("| 开始时间 | %s |" % result.get("start_time", ""))
     lines.append("| 结束时间 | %s |" % result.get("end_time", ""))
@@ -2381,15 +2942,19 @@ def render_report(result):
     if pts:
         lines.append("## 点位明细")
         lines.append("")
-        lines.append("| 序号 | 目标坐标(mm) | 定位开始 | 定位耗时 | 定位方式 | "
-                     "定位结果 | 匹配率 | 定位移动距离 | 失败原因 |")
-        lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+        lines.append("| 序号 | 目标坐标(mm) | 开始时间 | 结束时间 | "
+                     "定位耗时 | 定位方式 | 定位结果 | 匹配率 | "
+                     "重定位误差 | 失败原因 |")
+        lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | "
+                     "--- | --- |")
         for p in pts:
             dev = ("%.2f m" % p["deviation"]
                    if p.get("deviation") is not None else "—")
-            lines.append("| %s | (%s, %s) | %s | %s | %s | %s | %s | %s | %s |"
+            lines.append("| %s | (%s, %s) | %s | %s | %s | %s | %s | %s | "
+                         "%s | %s |"
                          % (p.get("index"), p.get("x"), p.get("y"),
                             p.get("start_time", ""),
+                            p.get("end_time", ""),
                             (_fmt_duration(p.get("elapsed"))
                              if p.get("elapsed") is not None else "—"),
                             p.get("method", ""), p.get("result", ""),

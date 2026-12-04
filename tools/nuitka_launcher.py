@@ -32,7 +32,7 @@ def _root_dir():
 def _error(msg):
     try:
         import ctypes
-        ctypes.windll.user32.MessageBoxW(None, msg, "AutoTest", 0x10)
+        ctypes.windll.user32.MessageBoxW(None, msg, "AP自动化测试平台", 0x10)
     except Exception:
         pass
 

@@ -6,7 +6,8 @@ import pytest
 
 from core.relocation import (_wait_dock_done, judge_cleaning_resume,
                              judge_relocation, parse_relocation_logs,
-                             relocation_method, render_report, sample_points)
+                             relocation_method, render_report, room_id_at,
+                             sample_points)
 from core.apos.map_data import parse_map_files
 
 META = {"width": 4, "height": 3, "resolution": 0.05,
@@ -145,9 +146,10 @@ def test_sample_points_covers_every_room_and_skips_forbid():
             grid[y * w + x] = 2
     meta = {"width": w, "height": h, "resolution": 0.05,
             "x_min": 0.0, "y_min": 0.0}
+    # 禁区缩小一些, 给房间1留出距边界 >30cm 的候选(新余量规则)
     forbid = [{"active": "forbid",
-               "vertexs": [[500, 500], [900, 500],
-                           [900, 1200], [500, 1200]]}]
+               "vertexs": [[500, 500], [700, 500],
+                           [700, 900], [500, 900]]}]
     pts = sample_points(bytes(seg), meta, count=10, grid=bytes(grid),
                         grid_meta=meta, forbid_areas=forbid)
     assert len(pts) == 10
@@ -158,7 +160,44 @@ def test_sample_points_covers_every_room_and_skips_forbid():
     vals = [gval(x, y) for x, y in pts]
     assert set(vals) == {1, 2}, vals  # 两个房间都覆盖到
     for x, y in pts:
-        assert not (500 <= x <= 900 and 500 <= y <= 1200), (x, y)
+        assert not (500 <= x <= 700 and 500 <= y <= 900), (x, y)
+
+
+def test_forbid_margin_and_charger_clearance():
+    """点位要离禁区边界、充电桩至少 30cm."""
+    from core.relocation import _charger_mm, _near_forbid
+    forbid = [{"active": "forbid",
+               "vertexs": [[0, 0], [1000, 0], [1000, 1000], [0, 1000]]}]
+    assert _near_forbid(500, 500, forbid, 300) is True     # 禁区内
+    assert _near_forbid(1200, 500, forbid, 300) is True    # 距边 200mm
+    assert _near_forbid(1400, 500, forbid, 300) is False   # 距边 400mm
+    x, y = _charger_mm([-0.75, -0.06])
+    assert abs(x + 750.0) < 1e-6 and abs(y + 60.0) < 1e-6
+
+
+def test_sample_points_excludes_room_and_room_id_at():
+    """同房间连续不可达被排除后, 选点不再落进该房间."""
+    w, h = 60, 40
+    seg = bytearray([255] * (w * h))
+    grid = bytearray([127] * (w * h))
+    for y in range(5, 35):
+        for x in range(5, 25):
+            seg[y * w + x] = 1
+            grid[y * w + x] = 1
+        for x in range(30, 55):
+            seg[y * w + x] = 2
+            grid[y * w + x] = 2
+    meta = {"width": w, "height": h, "resolution": 0.05,
+            "x_min": 0.0, "y_min": 0.0}
+    map_data = dict(meta, grid=bytes(grid), segment=bytes(seg),
+                    segment_meta=dict(meta))
+    pts = sample_points(bytes(seg), meta, count=10, grid=bytes(grid),
+                        grid_meta=meta, exclude_rooms={2})
+    assert pts
+    assert {room_id_at(map_data, x, y) for x, y in pts} == {1}
+    assert room_id_at(map_data, 600, 1000) == 1
+    assert room_id_at(map_data, 1700, 1000) == 2
+    assert room_id_at(map_data, 0, 0) == 0
 
 
 def test_allocate_rooms_min_one_each():
@@ -279,6 +318,34 @@ def test_judge_relocation_inplace_uses_target_area():
                          explored_m=5.0, area_center=(0, 0),
                          area_side_mm=1500)
     assert v["success"] is True
+
+
+def test_judge_relocation_uses_pause_pose_distance():
+    """通过判据: 回位后位姿与暂停点位姿距离 <= 0.3m."""
+    from core.relocation import judge_relocation
+    ok = parse_relocation_logs(["relocation success"])
+    pause = {"Result": True, "X": 1.0, "Y": 2.0}
+    v = judge_relocation(ok, {"Result": True, "X": 1.2, "Y": 2.1},
+                         pause, 0.3)
+    assert v["success"] is True and abs(v["deviation"] - 0.2236) < 1e-3
+    v = judge_relocation(ok, {"Result": True, "X": 1.4, "Y": 2.0},
+                         pause, 0.3)
+    assert v["success"] is False and "偏差" in v["reason"]
+
+
+def test_judge_relocation_uses_300mm_square_area():
+    """最终判定用目标点 300mm×300mm 方形范围, 不是 0.3m 半径。"""
+    from core.relocation import judge_relocation
+    ok = parse_relocation_logs(["relocation success"])
+    ref = {"Result": True, "X": 0.0, "Y": 0.0}
+    # 方形边界内(±0.15m) -> 通过
+    v = judge_relocation(ok, {"Result": True, "X": 0.15, "Y": 0.15}, ref, 0.3,
+                         area_center=(0, 0), area_side_mm=300)
+    assert v["success"] is True
+    # 距中心 0.2m(<0.3m), 但超出 ±0.15m -> 失败
+    v = judge_relocation(ok, {"Result": True, "X": 0.2, "Y": 0.0}, ref, 0.3,
+                         area_center=(0, 0), area_side_mm=300)
+    assert v["success"] is False and "清扫区域" in v["reason"]
 
 
 def test_judge_cleaning_resume_requires_zigzag_and_target_area():

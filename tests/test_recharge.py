@@ -15,6 +15,11 @@ class FakeStream:
         self.current = str(mapid)
         self.maps = list(saved or [])     # [{"mapId": ..., "bkmapPath": ...}]
         self.events = []
+        self.status = "work_status_charging"
+
+    def values(self):
+        return {"/CleanTask/CleanAppStatus":
+                {"CleanAppStatus": self.status}}
 
     def read_file_bytes(self, path, timeout_ms=5000, max_bytes=262144):
         return json.dumps({"maps": self.maps}).encode("utf-8")
@@ -32,6 +37,10 @@ class FakeStream:
                 "bkmapPath": ("/userdata/store/maps/%s/map/%s.bkmap"
                               % (self.current, self.current)),
             })
+        elif event == "delete_map":
+            self.current = ""
+        elif event == "upload_bkmap":
+            self.current = "200"
         return 0
 
 
@@ -140,6 +149,97 @@ def test_restore_test_map_fails_without_bkmap():
     assert any("找不到测试图" in line for line in logs)
 
 
+def test_read_base_pose_prefers_charger_center(monkeypatch):
+    import math
+
+    class S:
+        def values(self):
+            return {"/Charger/ChargerInfo": {
+                "PoseX": -767, "PoseY": 410, "PosePhi": -11}}
+
+    monkeypatch.setattr(recharge, "_read_pose",
+                        lambda _st: {"Result": True, "X": 0, "Y": 0,
+                                     "Phi": 0})
+    pose = recharge._read_base_pose(S())
+    assert abs(pose["X"] + 0.767) < 1e-9
+    assert abs(pose["Y"] - 0.410) < 1e-9
+    assert abs(pose["Phi"] - math.radians(-11)) < 1e-9
+
+
+def test_nearest_free_point_keeps_inside_and_snaps_outside():
+    md = {"width": 20, "height": 20, "resolution": 0.1,
+          "x_min": 0.0, "y_min": 0.0, "grid": bytes([1]) * 400,
+          "areas": {}}
+    assert recharge.nearest_free_point(md, (1.0, 1.0)) == (1.0, 1.0)
+    snapped = recharge.nearest_free_point(md, (2.5, 1.0))
+    assert snapped is not None
+    assert 1.7 <= snapped[0] <= 1.95
+    assert recharge.nearest_free_point(
+        {"width": 20, "height": 20, "resolution": 0.1, "x_min": 0.0,
+         "y_min": 0.0, "grid": bytes([0]) * 400, "areas": {}},
+        (1.0, 1.0)) is None
+
+
+def test_pull_back_to_free_keeps_angle_and_backs_off_wall():
+    grid = bytearray([1]) * (50 * 50)
+    for row in range(50):
+        for col in range(30, 50):
+            grid[row * 50 + col] = 0
+    md = {"width": 50, "height": 50, "resolution": 0.1,
+          "x_min": 0.0, "y_min": 0.0, "grid": bytes(grid),
+          "areas": {}}
+    assert recharge.pull_back_to_free(md, (1.0, 1.0), (2.0, 1.0)) == \
+        ((2.0, 1.0), 0.0)
+    xy, back = recharge.pull_back_to_free(md, (1.0, 1.0), (3.2, 1.0))
+    assert back > 0 and xy is not None
+    assert 2.7 <= xy[0] <= 2.95 and abs(xy[1] - 1.0) < 1e-9
+    blocked = {"width": 50, "height": 50, "resolution": 0.1,
+               "x_min": 0.0, "y_min": 0.0,
+               "grid": bytes([0]) * (50 * 50), "areas": {}}
+    assert recharge.pull_back_to_free(
+        blocked, (1.0, 1.0), (2.0, 1.0))[0] is None
+    assert recharge.pull_back_to_free(
+        None, (1.0, 1.0), (2.0, 1.0)) == ((2.0, 1.0), 0.0)
+
+
+def test_recharge_fail_event_detection():
+    assert recharge._recharge_fail_event(
+        "recv id:back_charger_fail from:400") == "back_charger_fail"
+    assert recharge._recharge_fail_event(
+        "EVENT infrared_guidance_back_charger_fail") == \
+        "infrared_guidance_back_charger_fail"
+    assert recharge._recharge_fail_event("normal path follow") == ""
+
+
+def test_parse_nav_pose_supports_both_log_formats():
+    assert recharge._parse_nav_pose(
+        "12-3 8:4:9.102/NA D/target_navigator.cpp:472 "
+        "cur_pose_ = (0.40, 0.39, -2.18) OpenPathByCircle") == (0.40, 0.39)
+    assert recharge._parse_nav_pose(
+        "CLEAN 11-30 7:24:52.887/NA D/motion_path_follow_zigzag.cpp:2336 "
+        "current_path_index_:1 cur_pose_(0.278372,-2.230347)"
+    ) == (0.278372, -2.230347)
+    assert recharge._parse_nav_pose("no pose here") is None
+
+
+def test_target_xy_applies_offset_inward_and_pullback():
+    grid = bytearray([1]) * (50 * 50)
+    md = {"width": 50, "height": 50, "resolution": 0.1,
+          "x_min": 0.0, "y_min": 0.0, "grid": bytes(grid), "areas": {}}
+    base = {"X": 1.0, "Y": 1.0, "Phi": 0.0}
+    xy, back, raw = recharge.target_xy(md, base, 90, 1.0)
+    assert xy == (2.2, 1.0) and back == 0.0 and raw == (2.2, 1.0)
+    xy, back, raw = recharge.target_xy(md, base, 180, 1.0)
+    assert abs(xy[0] - 1.2) < 1e-9 and abs(xy[1] - 2.2) < 1e-9
+    assert back == 0.0
+    for row in range(50):
+        for col in range(30, 50):
+            grid[row * 50 + col] = 0
+    md["grid"] = bytes(grid)
+    xy, back, raw = recharge.target_xy(md, base, 90, 2.0)
+    assert back > 0 and xy is not None and 2.7 <= xy[0] <= 2.95
+
+
 def test_point_geometry_uses_90_as_front():
     base = {"X": 1.0, "Y": 2.0, "Phi": 0.0}
     x, y = recharge.point_xy(base, 90, 1.0)
@@ -178,6 +278,171 @@ def test_heading_error_uses_slam_pose_phi():
     assert abs(err - 20.0) < 1e-6
 
 
+def test_wait_explore_map_waits_for_build_then_return(monkeypatch):
+    seq = iter(["work_status_charging", "work_status_explore_map",
+                "work_status_explore_map", "work_status_charging"])
+    monkeypatch.setattr(recharge, "_status_text",
+                        lambda _st: next(seq, "work_status_charging"))
+    monkeypatch.setattr(recharge, "_sleep", lambda *a, **k: True)
+    logs = []
+    assert recharge.wait_explore_map_done(
+        object(), timeout=30, log=logs.append)
+    assert any("进入建图状态" in line for line in logs)
+    assert any("已回到基站" in line for line in logs)
+
+
+def test_ensure_dedicated_map_reuses_existing(monkeypatch):
+    monkeypatch.setattr(recharge, "ensure_base_for_build",
+                        lambda *a, **k: True)
+    monkeypatch.setattr(recharge, "dedicated_map_exists", lambda ip: True)
+    monkeypatch.setattr(recharge, "build_dedicated_map",
+                        lambda *a, **k: (_ for _ in ()).throw(
+                            AssertionError("已有专用图不应再建图")))
+    logs = []
+    assert recharge.ensure_dedicated_map(
+        FakeStream(), object(), "1.2.3.4", logs.append) \
+        == recharge.DEDICATED_BKMP
+    assert any("使用已有回充专用图" in line for line in logs)
+
+
+def test_ensure_dedicated_map_exports_current_map(monkeypatch):
+    st = FakeStream(mapid="7",
+                    saved=[{"mapId": "7",
+                            "bkmapPath": "/userdata/store/maps/7/map/7.bkmap"}])
+    monkeypatch.setattr(recharge, "ensure_base_for_build",
+                        lambda *a, **k: True)
+    monkeypatch.setattr(recharge, "dedicated_map_exists", lambda ip: False)
+    seen = {}
+
+    def fake_pack(ip, log, st=None, mapid=None):
+        seen["mapid"] = mapid
+        return recharge.DEDICATED_BKMP
+
+    monkeypatch.setattr(recharge, "pack_dedicated_backup", fake_pack)
+    monkeypatch.setattr(recharge, "build_dedicated_map",
+                        lambda *a, **k: (_ for _ in ()).throw(
+                            AssertionError("导出成功不应再建图")))
+    logs = []
+    assert recharge.ensure_dedicated_map(
+        st, object(), "1.2.3.4", logs.append) == recharge.DEDICATED_BKMP
+    assert seen["mapid"] == "7"
+    assert any("导出为回充专用图" in line for line in logs)
+
+
+def test_startup_failure_does_not_write_report(monkeypatch, tmp_path):
+    st = FakeStream(mapid="5")
+    monkeypatch.setattr(
+        recharge, "open_test_io",
+        lambda *a, **k: (st, None, False, False))
+    monkeypatch.setattr(recharge, "close_test_io", lambda *a, **k: None)
+    monkeypatch.setattr(recharge, "_read_pose", lambda _st: {})
+    monkeypatch.setattr(recharge, "wait_base_pose", lambda *a, **k: {})
+    out = tmp_path / "out"
+    result, base, report = recharge.run_recharge_test(
+        "1.2.3.4", out_dir=str(out), build_map=False)
+    assert "读不到可靠的基站位姿" in (result.get("end_reason") or "")
+    assert report == "" and base == ""
+    assert not out.exists()
+
+
+def test_build_ready_excludes_base_station_and_base_tasks():
+    assert "work_status_base_station" not in recharge.BASE_STATUSES
+    assert "work_status_collect_dust" not in recharge.BASE_STATUSES
+    assert "work_status_wash_mop" not in recharge.BASE_STATUSES
+    assert "work_status_charging" in recharge.BASE_STATUSES
+    assert "work_status_full_charging" in recharge.BASE_STATUSES
+    assert "work_status_dry_mop" in recharge.BASE_STATUSES
+
+
+def test_stop_flag_accepts_threading_event():
+    import threading
+    ev = threading.Event()
+    flag = recharge._stop_flag(ev)
+    assert callable(flag) and flag() is False
+    ev.set()
+    assert flag() is True
+    assert recharge._stop_flag(None) is None
+
+
+def test_ensure_base_starts_find_charger_when_away(monkeypatch):
+    st = FakeStream()
+    st.status = "work_status_idle"
+    calls = {"find": 0, "stop": 0}
+
+    class Svc:
+        def start_find_charger(self):
+            calls["find"] += 1
+            return True
+
+    waits = iter([False, True])
+    monkeypatch.setattr(
+        recharge, "wait_base_status",
+        lambda *a, **k: next(waits, True))
+    monkeypatch.setattr(
+        recharge, "_stop_clean_idle",
+        lambda *a, **k: calls.__setitem__("stop", calls["stop"] + 1) or True)
+    logs = []
+    assert recharge.ensure_base_for_build(st, Svc(), logs.append)
+    assert calls["find"] == 1
+    assert any("下发回充" in line for line in logs)
+
+
+def test_pack_dedicated_backup_uses_full_bkmap(monkeypatch):
+    calls = {}
+    monkeypatch.setattr(recharge, "_ssh_ok", lambda ip, cmd, timeout=20: True)
+    monkeypatch.setattr(
+        recharge, "_pack_full_bkmap",
+        lambda ip, path, *a, **k: calls.setdefault("path", path) or True)
+    logs = []
+    assert recharge.pack_dedicated_backup("1.2.3.4", logs.append) \
+        == recharge.DEDICATED_BKMP
+    assert calls["path"] == recharge.DEDICATED_BKMP
+    assert any("已备份" in line for line in logs)
+
+
+def test_evict_oldest_map_skips_protected_and_uses_created_time(monkeypatch):
+    maps = [
+        {"mapId": "1", "bkmapPath": "/m/1.bkmap",
+         "createdTime": "2020-01-01T00:00:00Z"},
+        {"mapId": "2", "bkmapPath": "/m/2.bkmap",
+         "createdTime": "2021-01-01T00:00:00Z"},
+        {"mapId": "3", "bkmapPath": "/m/3.bkmap",
+         "createdTime": "2022-01-01T00:00:00Z"},
+    ]
+    st = FakeStream(mapid="3", saved=maps)
+    seen = {}
+    monkeypatch.setattr(recharge, "_stop_clean_idle", lambda *a, **k: True)
+    monkeypatch.setattr(recharge, "_wait_idle", lambda *a, **k: True)
+    def fake_load(st_, path, mid, log):
+        seen["load"] = (path, mid)
+        st_.current = mid
+        return True
+
+    def fake_delete(st_, log):
+        seen["deleted"] = st_.current
+        st_.current = ""
+        return True
+
+    monkeypatch.setattr(recharge, "_load_map", fake_load)
+    monkeypatch.setattr(recharge, "_delete_current_map", fake_delete)
+    logs = []
+    assert recharge.evict_oldest_map(st, logs.append, protect={"1"})
+    assert seen["load"] == ("/m/2.bkmap", "2")
+    assert seen["deleted"] == "2"
+
+
+def test_upload_dedicated_map_deletes_current_first(monkeypatch):
+    st = FakeStream(mapid="old")
+    monkeypatch.setattr(recharge, "_stop_clean_idle", lambda *a, **k: True)
+    monkeypatch.setattr(recharge, "_wait_idle", lambda *a, **k: True)
+    logs = []
+    mid = recharge.upload_dedicated_map(st, object(), logs.append)
+    assert mid == "200"
+    kinds = [ev[1] for ev in st.events]
+    assert kinds.index("delete_map") < kinds.index("upload_bkmap")
+    assert any("已从备份恢复专用图" in line for line in logs)
+
+
 def test_recharge_worker_runs_and_reports(monkeypatch):
     """Worker 把执行器结果/状态转成 Qt 信号(不连真机)。"""
     import gui.recharge_page as rp
@@ -208,6 +473,17 @@ def test_recharge_page_updates_row_on_worker_state():
     assert app is not None
     from gui.recharge_page import RechargePage
     page = RechargePage(device=None)
+    from PySide6.QtWidgets import QHeaderView
+    hdr = page.table.horizontalHeader()
+    assert hdr.sectionResizeMode(9) == QHeaderView.Stretch
+    assert hdr.sectionResizeMode(8) == QHeaderView.ResizeToContents
+    assert page.table.columnWidth(3) == 64
+    assert page.table.columnWidth(4) == 88
+    assert not hasattr(page, "build_map_chk"), "测试前建图改为默认, 不再有勾选框"
+    page._append("测试日志")
+    import re
+    assert re.search(r"^\[\d\d:\d\d:\d\d\] 测试日志$",
+                     page.log.toPlainText().splitlines()[-1])
     page._on_state({"kind": "point", "phase": "run", "index": 0,
                     "row": {"angle": 90, "dist": 1.0, "orient": "前"}})
     assert page.table.item(0, 3).text() == "进行中"

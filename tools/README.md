@@ -11,6 +11,7 @@
 | `prune_releases.py` | `.github/workflows/prune.yml`(每月自动) | 存储瘦身: 删掉「最近 N 个」之外的 GitHub Release(只删 Release 与资产, **不动 tag/历史**); 默认演练, `--apply` 才真删 |
 | `release.py` | `build.bat`、`docs/RELEASE.md` | 发版: 版本一致性闸门 → 走 CI → 传 GitHub Release → 更新 version.json → 打 tag → 校验下载链路 |
 | `verify_release.py` | 上面 release 的收尾 | 站在**用户视角**验证: 取清单 → sha256 → 资产 → zip 头 |
+| `notify_release.py` | `.github/workflows/release.yml`(正式发布成功后) | 给钉钉群发“工具名称 + 版本号 + 变更摘要 + 下载链接”; 凭据读 `DINGTALK_WEBHOOK(SECRET)`, `--dry-run` 不发 |
 | `check_compat.py` | 测试参数化调用 | 兼容性检查(依赖/接口/配置项) |
 | `check_render.py` | 测试参数化调用 | 离屏渲染 GUI, 确认界面能起来 |
 | `verify_update_download.py` | 测试参数化调用 | 校验更新包下载链路 |

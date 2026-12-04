@@ -40,3 +40,6 @@ dist_nuitka/
 
 # 脚本误写出的临时日志(根目录零散文件)
 @AutomationLog.txt
+
+# OTA 启动成功标记(运行时生成, 不入库)
+_update_ok.txt

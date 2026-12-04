@@ -158,7 +158,7 @@ def point_area_entry(point, side=POINT_SIDE, count=POINT_CLEAN_COUNT,
     pt = parse_point(point)
     if not pt:
         return None
-    half = max(100, int(side) // 2)
+    half = max(50, int(side) // 2)   # 最小 100mm(parse_zones 下限)
     x, y = pt
     rect = [x - half, y - half, x + half, y + half]
     entry = zone_area_entries([rect], start_id=start_id)[0]

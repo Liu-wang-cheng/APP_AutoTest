@@ -41,6 +41,13 @@ EVENT_CB = ctypes.CFUNCTYPE(None, ctypes.c_int32, ctypes.c_char_p,
 _SDK_LOCK = threading.RLock()
 _BP_LOCK = threading.RLock()
 
+#: 推送续期间隔(秒): 机器人约 30~40 秒不续期会自己停推; 实测在同一句柄上
+#: 每 10 秒重发 PropertyUploadAdd 可一直保持推送(用户 2026-12-04 实测)。
+REFRESH_INTERVAL_S = 10.0
+
+#: 推送超过这么久没更新才算真断; 先续期, 续期无效才重建会话。
+STALE_REBUILD_S = 12.0
+
 
 class _Serialized:
     """给 WinDLL 对象包一层: 每次方法调用都拿同一把进程级锁(只包单次调用)。"""
@@ -87,7 +94,7 @@ class UploadStream:
         #: 回调 thunk 保活池(用户 2026-12-01 闪退审查): SDK DeInit 之后内部
         #  线程仍可能派发最后一个回调; CFUNCTYPE 一旦被 GC, C++ 再调就是
         #  野指针 → `Windows fatal exception: access violation` 原生闪退。
-        #  推流每 30~40 秒重建一次会话, 这个窗口非常多, 所以 thunk 永不释放。
+        #  会话重建/停流时仍可能派发最后一个回调, 所以 thunk 永不释放。
         self._cb_keepalive = []
         #: 回调入口开关: 停流时先关掉, 迟到回调直接返回, 不再碰已释放的数据
         self._accept_events = False
@@ -95,9 +102,9 @@ class UploadStream:
         self._api = None             # (libapos_client, BinpackCLR)
         self._paths = []
         self._ip = ""
-        #: 推送看门狗: 机器人侧推送约 30~40 秒会自己停, 需要定期 AposSdkInit
-        #  重建会话(GUI 的 ParamService 有自己的看门狗; 测试/脚本直接 new
-        #  UploadStream 时用 auto_restart=True 打开这条)。
+        #: 推送看门狗: 机器人侧推送约 30~40 秒不续期会自己停, 定期重发
+        #  PropertyUploadAdd 即可续期(GUI 的 ParamService 有自己的看门狗;
+        #  测试/脚本直接 new UploadStream 时用 auto_restart=True 打开这条)。
         self._auto_restart = False
         self._keepalive_stop = threading.Event()
         self._keepalive_thread = None
@@ -111,12 +118,23 @@ class UploadStream:
     def running(self):
         return self._handle > 0
 
+    def wait_ready(self, timeout_s=2.0):
+        """等待会话重建完成(句柄就绪); 重建窗口内命令先等一下再发."""
+        if self.running:
+            return True
+        end = time.time() + max(0.0, float(timeout_s or 0.0))
+        while time.time() < end:
+            if self.running:
+                return True
+            time.sleep(0.1)
+        return self.running
+
     def start(self, ip, paths, preserve=False, auto_restart=False):
         """连接机器人并开始接收上传流。失败返回 False（调用方退回轮询）。
 
         preserve=True: 重启订阅时保留已收到的值（界面不闪空）。
-        auto_restart=True: 开启推送看门狗, 每 ~28 秒重建一次会话
-        （机器人推送约 30~40 秒会自己停; 测试/脚本场景用）。
+        auto_restart=True: 开启推送看门狗, 每 10 秒重发 PropertyUploadAdd
+        续期(机器人推送约 30~40 秒不续期会停); 续期无效才重建会话。
         """
         with self._life:
             return self._start(ip, paths, preserve, auto_restart)
@@ -162,11 +180,22 @@ class UploadStream:
             topics = [b"/AposSystem/PropertyUpload",
                       b"/AposSystem/ServiceResponse"]
             arr = (ctypes.c_char_p * len(topics))(*topics)
-            if client.AposSdkSetEventSubscribe(handle, cb, arr, len(topics)) != 0:
+            # 新会话刚 Init 时订阅偶发失败(机器人侧旧会话还在释放),
+            # 短重试几次通常能成功; 失败后也必须保留看门狗(用户 2026-12-04)
+            rc = -1
+            for _try in range(3):
+                rc = client.AposSdkSetEventSubscribe(
+                    handle, cb, arr, len(topics))
+                if rc == 0:
+                    break
+                time.sleep(0.4)
+            if rc != 0:
                 self.last_error = "订阅 PropertyUpload 失败"
                 log.info("[上传流] 订阅 PropertyUpload 失败")
-                # 失败也保留旧值: 看门狗马上会重试, 界面/采样不要闪成空值
-                self.stop(clear=not preserve)
+                # 失败也保留旧值: 看门狗马上会重试, 界面/采样不要闪成空值。
+                # ★ 这里不能走 stop(): 它会置 _keepalive_stop, 看门狗线程
+                #   会永久退出, 之后推送/命令再也恢复不了。
+                self._stop_locked(clear=not preserve)
                 self._paths = list(paths)   # 失败也保留, 供看门狗重试
                 return False
             self._accept_events = True      # 订阅成功后回调才允许处理
@@ -183,7 +212,8 @@ class UploadStream:
         except Exception as e:
             self.last_error = "PropertyUploadAdd 异常: %s" % e
             log.info(f"[上传流] 启动失败: {e}")
-            self.stop(clear=not preserve)
+            # 同上: 内部失败不能停看门狗, 否则通道永不恢复
+            self._stop_locked(clear=not preserve)
             self._paths = list(paths)       # 失败也保留, 供看门狗重试
             return False
         log.info(f"[上传流] 已订阅 {len(paths)} 条属性: {ip}")
@@ -202,14 +232,24 @@ class UploadStream:
         self._keepalive_thread.start()
 
     def _keepalive_loop(self):
-        """推送看门狗: 定期重建会话, 会话失效(下发 -1/属性冻结)自动恢复。"""
-        while not self._keepalive_stop.wait(28.0):
+        """推送看门狗: 每 10 秒续期订阅, 真断推才重建会话.
+
+        ★ 用户 2026-12-04 实测: 机器人推送约 30~40 秒后会停, 但在**同一个
+          句柄**上重发 `/AposSystem/PropertyUploadAdd` 就能续期; 定期读属性
+          无效。以前每 28 秒主动 `AposSdkInit` 重建会话会不断产生
+          TIME_WAIT/会话抖动, AP 共存时更容易订阅失败。现在只在续期后仍
+          没有推送时才重建会话。
+        """
+        while True:
+            # 会话已断时短间隔重试(2.5s), 正常时每 10 秒续期一次
+            down = not self.running
+            if self._keepalive_stop.wait(2.5 if down else REFRESH_INTERVAL_S):
+                break
             if not self._auto_restart:
                 break               # 调用方已关掉看门狗(普通 start)
             if not self.running:
                 # ★ 会话断了(机器人重启/网络抖动): 继续重连, 只有显式
-                #   stop()(置 _keepalive_stop)才退出看门狗。原来这里直接
-                #   break, 一次重连失败后推送通道就再也不恢复。
+                #   stop()(置 _keepalive_stop)才退出看门狗。
                 try:
                     self.restart()
                 except Exception as e:
@@ -217,6 +257,18 @@ class UploadStream:
                 continue
             # 长时间分块读(地图包)期间不要中途换句柄
             if time.time() - self._last_io < 5.0:
+                continue
+            last = self.last_event()
+            age = (time.time() - last) if last else None
+            if age is not None and age <= STALE_REBUILD_S:
+                # 推送还新鲜: 只续期, 不重建会话
+                self.refresh_subscription()
+                continue
+            # 已停推/还没收到第一条: 先续期, 给机器人 2 秒; 仍无推送再重建
+            self.refresh_subscription()
+            time.sleep(2.0)
+            last2 = self.last_event()
+            if last2 and time.time() - last2 <= STALE_REBUILD_S:
                 continue
             try:
                 if not self.restart():
@@ -256,8 +308,7 @@ class UploadStream:
         self._paths = []
 
     def restart(self):
-        """换一个新句柄重新订阅（机器人推送约 35 秒后会自己停掉，实测重发
-        PropertyUploadAdd / 重新 Subscribe 都无效，只有新的 AposSdkInit 能恢复）。
+        """换一个新句柄重新订阅（推送续期无效时的最后手段）。
 
         保留已收到的值，界面不会闪空。
         """
@@ -266,6 +317,40 @@ class UploadStream:
             return False
         return self.start(self._ip, paths, preserve=True,
                           auto_restart=self._auto_restart)
+
+    def refresh_subscription(self):
+        """在同一句柄上重发 PropertyUploadAdd, 给机器人推送续期.
+
+        用户 2026-12-04 实测: 机器人约 30~40 秒不续期会停推; 每 10 秒重发
+        可一直保持推送, 且不产生新会话/TIME_WAIT。返回 True = 已发送。
+        """
+        if not self.running:
+            return False
+        paths = list(self._paths)
+        if not paths:
+            return False
+        with self._life:
+            if not self.running:
+                return False
+            client, bp = self._api
+            handle = self._handle
+            try:
+                # 构造 BinPack 时加锁; 发送放锁外(SDK 收线程的回调要拿锁)
+                with self._api_lock:
+                    root = bp.Init()
+                    for path in paths:
+                        sub = bp.Init()
+                        bp.SetInt32(sub, b"offset", 0)
+                        bp.SetInt32(
+                            sub, b"len",
+                            256 if path in client_mod.BINARY_PATHS else 800)
+                        bp.SetObject(root, str(path).encode("utf-8"), sub)
+                rc = int(client.AposSdkSendEvent(
+                    handle, b"/AposSystem/PropertyUploadAdd", root))
+                return rc >= 0
+            except Exception as e:
+                log.debug(f"[上传流] 推送续期失败: {e}")
+                return False
 
     # ── 数据 ──
     def values(self):
@@ -433,7 +518,7 @@ class UploadStream:
         无参事件用 `send_event`；需要挡位/清扫类型这类参数时用这里：
         bool/int → INT32，float → FLOAT，其它 → STRING，全部挂在根节点。
         """
-        if not self.running or not event_id:
+        if not self.wait_ready(2.0) or not event_id:
             return -1
         with self._life:
             if not self.running:
@@ -592,7 +677,7 @@ class UploadStream:
         机器人把 JSON 放进 BinPack 的 `JsonParam` 字段：服务类接口
         （如 `/Fan/SetLevel`）就是这么调用的。
         """
-        if not self.running or not topic:
+        if not self.wait_ready(2.0) or not topic:
             return -1
         with self._life:
             if not self.running:
@@ -650,7 +735,7 @@ class UploadStream:
           `{Cmd:"PostEvent", Params:{Topic, Event, Params:{}}}`
         返回 SDK 返回值（<0 视为失败）。
         """
-        if not self.running:
+        if not self.wait_ready(2.0):
             return -1
         with self._life:
             if not self.running:

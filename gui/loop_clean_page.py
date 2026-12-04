@@ -542,28 +542,28 @@ class LoopCleanPage(MapCacheMixin, QWidget):
             text = _rooms_text(dlg.rooms)
             edit.setProperty("rooms_text", text)
             edit.setText(text)
-            self.log.appendPlainText(
+            self._append(
                 "[地图] 已选择房间: %s" % text if dlg.rooms
                 else "[地图] 已清空选区")
         elif ctype == "zones":
             edit.setProperty("zones", parse_zones(dlg.zones))
             _show_zones(edit, dlg.zones)
             if dlg.zones:
-                self.log.appendPlainText(
+                self._append(
                     "[地图] 已选择划区: %d 个区域（%s）"
                     % (len(dlg.zones), "；".join(
                         "(%d,%d)-(%d,%d)" % tuple(z) for z in dlg.zones)))
             else:
-                self.log.appendPlainText("[地图] 已清空划区")
+                self._append("[地图] 已清空划区")
         else:
             edit.setProperty("point", list(dlg.point) if dlg.point else None)
             edit.setText(point_text(dlg.point))
             if dlg.point:
-                self.log.appendPlainText(
+                self._append(
                     "[地图] 已选择定点: (%d, %d)（1.5m 见方，扫 2 遍）"
                     % tuple(dlg.point))
             else:
-                self.log.appendPlainText("[地图] 已清空定点")
+                self._append("[地图] 已清空定点")
         self._save_settings()
 
     def _load_settings(self):

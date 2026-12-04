@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """重定位测试页：自动生成的目标点位地图(点位可编辑), 结果用标记颜色表示。"""
 import threading
+import time
 
 from PySide6.QtCore import (QEvent, QObject, QPointF, QRectF, Qt, QThread,
                             QTimer, Signal)
@@ -479,7 +480,8 @@ class RelocationPage(QWidget):
         self.stop()
 
     def _append_log(self, msg):
-        self.log_view.appendPlainText(msg)
+        self.log_view.appendPlainText(
+            "[%s] %s" % (time.strftime("%H:%M:%S"), str(msg)))
 
     def _on_state(self, ev):
         kind = ev.get("kind")

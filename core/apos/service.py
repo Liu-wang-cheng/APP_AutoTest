@@ -89,6 +89,8 @@ class ParamService:
         self._stream_stalls = 0
         self._stream_fallback = False
         self._stream_retry_at = 0.0
+        #: 断流时先重发订阅续期的次数(连续两次无效才重建会话)
+        self._stream_refresh_tries = 0
         #: 外部（续航测试）独占推流时置位: 不再建流/读属性，让出机器人
         #  推送会话, 避免同一台机器人上两条推送会话互相挤掉（用户 2026-11-26）
         self._stream_paused = False
@@ -112,6 +114,7 @@ class ParamService:
         self._stream_stalls = 0
         self._stream_fallback = False
         self._stream_retry_at = 0.0
+        self._stream_refresh_tries = 0
         self.stop()
         if self.stream is not None:
             try:
@@ -283,9 +286,23 @@ class ParamService:
         return out
 
     # ── 清扫控制（自动化/续航测试用，10.21 真机验证） ──
-    def _stream_ready(self):
+    def _stream_ready(self, wait_s=0.0):
+        """上传流是否可用; wait_s>0 时在会话重建窗口内等一会儿再判失败.
+
+        看门狗每 28s 换新句柄, 重建期间 running=False; 控制命令如果正好
+        撞上这个窗口会误返回 False(2026-12-04)。关键命令用 wait_s 等它恢复。
+        """
         stream = self.stream
-        return stream is not None and getattr(stream, "running", False)
+        if stream is None:
+            return False
+        if getattr(stream, "running", False):
+            return True
+        end = time.time() + max(0.0, float(wait_s or 0.0))
+        while time.time() < end:
+            time.sleep(0.2)
+            if getattr(stream, "running", False):
+                return True
+        return False
 
     def set_clean_mode(self, mode):
         """设置清扫模式：sweepOnly / sweepMop / mopOnly。
@@ -293,7 +310,7 @@ class ParamService:
         机器人日志确认：`/Task/SetCleanMode` → SetCleanType:
         CLEAN_TYPE_SWEEP / CLEAN_TYPE_SWEEP_AND_MOP / CLEAN_TYPE_MOP。
         """
-        if not self._stream_ready():
+        if not self._stream_ready(wait_s=4.0):
             return False
         try:
             return self.stream.send_binpack_event(
@@ -313,7 +330,7 @@ class ParamService:
           但 APP/云端显示的用户挡位由 network 的 FanLevelServer 维护，
           不一定同步；补写属性是最稳妥的尝试（不支持的固件会忽略）。
         """
-        if not self._stream_ready():
+        if not self._stream_ready(wait_s=4.0):
             return False
         level = int(level)
         try:
@@ -339,7 +356,7 @@ class ParamService:
              `{WaterLevelUserSet:N}` —— 写用户设置，APP/云端显示的是它。
         只发第 1 步会改运行挡位，但 APP 里仍是旧值（用户反馈）。
         """
-        if not self._stream_ready():
+        if not self._stream_ready(wait_s=4.0):
             return False
         level = int(level)
         try:
@@ -399,6 +416,27 @@ class ParamService:
             log.info(f"[控制] 启动清扫失败: {e}")
             return False
 
+    def start_explore_map(self):
+        """从基站/空闲状态启动探索建图任务。
+
+        事件来自机器人 task_manager.json:
+        `app_sweeper_start_explore_map` → 状态 `work_status_explore_map`。
+        对 NODE_BASE_STATION 的处理是 exit 后 running, 所以不需要先清扫。
+        """
+        if not self._stream_ready():
+            return False
+        try:
+            # 与 APP「重新建图」同款参数(2026-12-03 抓包):
+            # APP 先发 sdio Control/HOMETAILOR CREATE_MAP, 机器人转成
+            # app_sweeper_start_explore_map + afterExplore=RECHARGE_AFTER_EXPLORE_MAP,
+            # 建图结束后自动回充。
+            return self.stream.post_event(
+                "/event/task_manager", "app_sweeper_start_explore_map",
+                {"afterExplore": "RECHARGE_AFTER_EXPLORE_MAP"}) >= 0
+        except Exception as e:
+            log.info(f"[控制] 启动探索建图失败: {e}")
+            return False
+
     def start_area_clean(self, area_ids):
         """划区清扫: 按手动区域(areaValue) ID 列表清扫。
 
@@ -408,7 +446,7 @@ class ParamService:
           `FILL_TYPE_END`、`clean_area_type_` 为空 —— 机器人会报
           `clean_cannot_arrive`(区域不可达) 然后直接回充(2026-11-28 真机对比)。
         """
-        if not self._stream_ready():
+        if not self._stream_ready(wait_s=4.0):
             return False
         ids = []
         for v in (area_ids or []):
@@ -493,7 +531,7 @@ class ParamService:
         机器人用 Areainfo **整体替换** areaValue(手动区域列表)，所以多次
         划区只会保留最后一次；坐标是毫米，顶点顺序见上（任意方向都行）。
         """
-        if not self._stream_ready():
+        if not self._stream_ready(wait_s=4.0):
             return False
         try:
             text = json.dumps({"Areainfo": list(areas or [])},
@@ -514,7 +552,7 @@ class ParamService:
 
     def start_find_charger(self):
         """开始找桩/回充。"""
-        if not self._stream_ready():
+        if not self._stream_ready(wait_s=4.0):
             return False
         try:
             return self.stream.post_event("/event/task_manager",
@@ -543,7 +581,7 @@ class ParamService:
             会被吞掉(任务一直停在 pause)。所以按当前状态只发一个事件,
             调用方用 _stop_clean_idle 兜底重试另一个。
         """
-        if not self._stream_ready():
+        if not self._stream_ready(wait_s=4.0):
             return False
         status = self._clean_app_status().lower()
         event = "stop_clean" if "pause" in status else "app_sweeper_stop_clean"
@@ -967,10 +1005,11 @@ class ParamService:
         self._wake.set()          # 让采集线程立刻用轮询读一次
 
     def _watch_stream(self, stall=6.0):
-        """看门狗：推送流约 30~40 秒后会自己停（机器人侧），重发 Add/重订阅都
-        无效，只有换一个新句柄重新 AposSdkInit 才能恢复（实测）。
+        """看门狗：推送流约 30~40 秒后会自己停（机器人侧）。
 
-        没有这条，界面会在启动半分钟后永远停在最后一个数值。
+        ★ 用户 2026-12-04 实测: 在同一句柄上重发 `/AposSystem/PropertyUploadAdd`
+          就能续期(每 10 秒一次可一直维持), 不需要重建会话。这里断流时先
+          续期, 连续两次仍无推送才重建句柄, 避免会话抖动/AP 共存时订阅失败。
         """
         stream = self.stream
         if stream is None:
@@ -1023,7 +1062,23 @@ class ParamService:
             return
         if not last or now - last <= stall:
             self._stream_stalls = 0      # 推送正常, 清零连续中断计数
+            self._stream_refresh_tries = 0
             return
+        # 先重发订阅续期(同句柄, 不换会话); 连续两次无效再走重建
+        if self._stream_refresh_tries < 2:
+            try:
+                refreshed = bool(stream.refresh_subscription())
+            except Exception:
+                refreshed = False
+            self._stream_refresh_tries += 1
+            self._watch_at = now + 5.0
+            if refreshed:
+                self._stream_stalls = 0
+                log.info("[上传流] 推送中断 %.0f 秒, 已重发订阅续期%s"
+                         % (now - last, "（AP 共存）" if ap else ""))
+                return
+        else:
+            self._stream_refresh_tries = 0
         self._watch_at = now + (30.0 if ap else 15.0)
         self._stream_stalls += 1
         log.info("[上传流] 推送中断 %.0f 秒 (第 %d 次), 重新建立订阅%s"

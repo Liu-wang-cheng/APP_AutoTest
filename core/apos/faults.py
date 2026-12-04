@@ -71,7 +71,7 @@ def is_station_fault(event):
 _GENERIC_ERROR_TOKENS = frozenset({
     "error", "error_code", "error_id", "error_msg", "error_time",
     "error_flag", "error_count", "error_status", "is_error",
-    "has_error", "turidity_error",
+    "has_error", "turidity_error", "error_type",
 })
 
 _EVENT_FIELD_RE = re.compile(

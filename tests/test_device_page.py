@@ -107,7 +107,7 @@ def test_work_status_and_carrier_mode_are_chinese():
     item = {"path": "/CleanTask/CleanAppStatus"}
     for raw, zh in (
             ("work_status_back_charge", "回充中"),
-            ("work_status_base_station", "基站任务中"),
+            ("work_status_base_station", "对桩中"),
             ("work_status_area_clean", "划区清扫中"),
             ("work_status_curpoint_clean", "定点清扫中"),
             ("work_status_error", "故障"),
@@ -515,10 +515,10 @@ def test_recharge_page_layout(qapp):
     p = RechargePage()
     try:
         assert p.table.rowCount() == 30      # 10 点位 × 左/前/右
-        assert p.table.columnCount() == 9
+        assert p.table.columnCount() == 10
         assert p.open_report_btn.text() == "打开报告"
         assert not hasattr(p, "demo_chk")    # 正式工具不再有演示数据开关
-        assert p.timeout_spin.value() == 180   # 单点位回充时限默认 180s
+        assert p.timeout_spin.value() == 180   # 用户允许的回充时限默认 180s
         from gui.recharge_page import TIMEOUT_REASON
         p._set_row(0, False, 180.0, "—", 0, TIMEOUT_REASON)
         assert p.table.item(0, 4).text() == "回充超时"

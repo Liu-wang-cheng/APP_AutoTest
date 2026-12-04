@@ -54,6 +54,10 @@ def open_test_io(ip, stream=None, mcu=None, paths=None, attempts=3,
     start_kwargs = dict(start_kwargs or {})
     paths = list(paths or [])
     own_stream = stream is None
+    #: 测试自建的流开启看门狗: 机器人推送 ~30-40 秒会停, 不开会自动断流,
+    #: 后续控制命令全部失败(用户 2026-12-04: 优先保证测试任务畅通)
+    if own_stream:
+        start_kwargs.setdefault("auto_restart", True)
     st = stream if stream is not None else UploadStream()
     if own_stream or not getattr(st, "running", False):
         connected = False
@@ -158,7 +162,25 @@ def keepalive(st, state, log_fn, ip, paths):
             if now - since < grace:
                 return False
         elif now - last < fresh:
+            state["refresh_tries"] = 0     # 推送正常, 续期计数清零
             return False
+    # 推送已停滞: 先重发订阅续期(同句柄), 连续两次仍无效再重建会话
+    tries = int(state.get("refresh_tries", 0) or 0)
+    if tries < 2:
+        ok = False
+        try:
+            ok = bool(getattr(st, "refresh_subscription")())
+        except Exception:
+            ok = False
+        state["refresh_tries"] = tries + 1
+        state["next_try"] = now + 5.0
+        state["since"] = now               # 等续期后的推送, 重新计宽限
+        if ok:
+            log_fn("[推送] 推送停滞, 已重发订阅续期%s"
+                   % ("（AP 共存）" if ap else ""))
+            return False
+        # 续期发送失败: 继续走重建
+    state["refresh_tries"] = 0
     state["last_restart"] = now
     delays = (0.0, 5.0, 15.0) if ap else (0.0, 3.0, 5.0)
     for delay in delays:

@@ -14,7 +14,7 @@ from PySide6.QtCore import (QPointF, QRectF, Qt, QThread, QTimer, QUrl,
                             Signal)
 from PySide6.QtGui import (QColor, QDesktopServices, QFont, QPainter,
                            QPalette, QPen, QPolygonF)
-from PySide6.QtWidgets import (QCheckBox, QHBoxLayout, QHeaderView, QLabel,
+from PySide6.QtWidgets import (QHBoxLayout, QHeaderView, QLabel,
                                QMessageBox, QPlainTextEdit, QPushButton,
                                QSpinBox, QSplitter, QTableWidget,
                                QTableWidgetItem, QVBoxLayout, QWidget)
@@ -863,6 +863,7 @@ class RechargeWorker(QThread):
     def __init__(self, ip, retries=3, timeout=180.0, build_map=False,
                  peer=None, stream=None, parent=None):
         super().__init__(parent)
+        self.setObjectName("RechargeWorker")
         self._ip = ip
         self._retries = int(retries)
         self._timeout = float(timeout)
@@ -875,13 +876,11 @@ class RechargeWorker(QThread):
         self._stop.set()
 
     def run(self):
-        peer_paused = False
+        ok, msg, base = False, "", ""
         try:
-            if self._peer is not None:
-                try:
-                    peer_paused = bool(self._peer.pause_param_stream())
-                except Exception:
-                    peer_paused = False
+            # ★ 不要 pause 设备页推流: 暂停后设备页 watchdog 不再保活,
+            #   APOS 推送几分钟没数据就会停在旧 work_status(建图中→回充中),
+            #   测试会一直以为没进充电。设备页继续跑, 测试直接复用同一条流。
             if self._peer is not None:
                 try:
                     use_stream, use_mcu = self._peer.test_io(self._stream)
@@ -900,15 +899,11 @@ class RechargeWorker(QThread):
             msg = "完成 %d 个点位，通过 %d" % (len(cases), passed)
             if not ok:
                 msg += "；未完成: %s" % (result.get("end_reason") or "异常")
-            self.finished_run.emit(ok, msg, base)
         except Exception as e:
-            self.finished_run.emit(False, "启动失败: %s" % e, "")
-        finally:
-            if peer_paused:
-                try:
-                    self._peer.resume_param_stream()
-                except Exception:
-                    pass
+            ok, msg, base = False, "启动失败: %s" % e, ""
+        # ★ 信号放在 run 的最后: 槽里会把 worker 置空, 如果这时 run() 还没
+        #   返回, QThread 会在运行中被析构 → qFatal 闪退
+        self.finished_run.emit(ok, msg, base)
 
 
 class RechargePage(QWidget):
@@ -943,10 +938,7 @@ class RechargePage(QWidget):
         title.setStyleSheet("font-size:16px;font-weight:700;color:#1e293b;")
         head.addWidget(title)
         head.addSpacing(14)
-        self.build_map_chk = QCheckBox("测试前建图")
-        self.build_map_chk.setChecked(True)
-        self.build_map_chk.setToolTip("测试前先让机器人建图，等回充进入充电状态再开始")
-        head.addWidget(self.build_map_chk)
+        # 测试前建图是固定流程, 不再提供勾选(用户 2026-12-03)
         head.addSpacing(12)
         head.addWidget(QLabel("导航重试"))
         self.retry_spin = QSpinBox()
@@ -955,15 +947,15 @@ class RechargePage(QWidget):
         self.retry_spin.setToolTip("单个目标导航失败后的最大尝试次数")
         head.addWidget(self.retry_spin)
         head.addSpacing(12)
-        head.addWidget(QLabel("回充超时"))
+        head.addWidget(QLabel("回充时限"))
         self.timeout_spin = QSpinBox()
         self.timeout_spin.setRange(60, 900)
-        # 单个点位从「开始回充」到进入成功状态的时限, 超时判失败(原因记「回充超时」)。
-        # 只是工具的判定时限, 不干预机器人自身的回充时长(机器人自带配置, 通常 20 分钟)。
+        # 用户允许的单点回充时长: 只在上桩成功后判定是否超限, 不打断回充
         self.timeout_spin.setValue(180)
         self.timeout_spin.setSuffix(" 秒")
         self.timeout_spin.setToolTip(
-            "单个点位回充判定时限，超时记「回充超时」；不影响机器人自身回充时长")
+            "单个点位允许的回充时长；超过则结果记「回充超时」，"
+            "但不会打断回充，仍等机器人真正上桩/失败")
         head.addWidget(self.timeout_spin)
         head.addSpacing(10)
         self.start_btn = QPushButton("开始测试")
@@ -1016,10 +1008,10 @@ class RechargePage(QWidget):
         t_title.setStyleSheet(
             "color:#2563eb;font-weight:bold;font-size:13px;")
         tl.addWidget(t_title)
-        self.table = QTableWidget(0, 9)
+        self.table = QTableWidget(0, 10)
         self.table.setHorizontalHeaderLabels(
             ["#", "点位", "朝向", "导航", "回充结果", "用时(s)",
-             "碰撞方向", "碰撞次数", "失败原因"])
+             "碰撞方向", "碰撞次数", "故障", "失败原因"])
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(26)
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
@@ -1038,12 +1030,16 @@ class RechargePage(QWidget):
         hdr.setSectionResizeMode(0, QHeaderView.ResizeToContents)
         hdr.setSectionResizeMode(1, QHeaderView.ResizeToContents)
         hdr.setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        hdr.setSectionResizeMode(3, QHeaderView.Stretch)
-        hdr.setSectionResizeMode(4, QHeaderView.Stretch)
+        # 导航/回充结果固定窄列, 把剩余宽度留给「失败原因」
+        hdr.setSectionResizeMode(3, QHeaderView.Fixed)
+        hdr.setSectionResizeMode(4, QHeaderView.Fixed)
+        self.table.setColumnWidth(3, 64)
+        self.table.setColumnWidth(4, 88)
         hdr.setSectionResizeMode(5, QHeaderView.ResizeToContents)
         hdr.setSectionResizeMode(6, QHeaderView.ResizeToContents)
         hdr.setSectionResizeMode(7, QHeaderView.ResizeToContents)
         hdr.setSectionResizeMode(8, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(9, QHeaderView.Stretch)
         self.table.setMinimumHeight(120)
         tl.addWidget(self.table, 1)
         bl.addWidget(table_box, 3)
@@ -1091,7 +1087,7 @@ class RechargePage(QWidget):
                 for orient, _ in ORIENTS:
                     self.table.insertRow(row)
                     vals = [str(row + 1), "%d° %.0fm" % (angle, dist),
-                            orient, "—", "—", "—", "—", "0", ""]
+                            orient, "—", "—", "—", "—", "0", "", ""]
                     for col, text in enumerate(vals):
                         item = QTableWidgetItem(text)
                         item.setTextAlignment(Qt.AlignCenter)
@@ -1124,7 +1120,7 @@ class RechargePage(QWidget):
                 return
         self._report = ""
         self._fill_table()
-        self.table.setEnabled(False)
+        # 不 disable 表格: 禁用后滚轮/滚动条也失效, 测试中无法查看点位进度
         self.start_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
         self.map_view.clear()
@@ -1135,11 +1131,12 @@ class RechargePage(QWidget):
         self.worker = RechargeWorker(
             ip, retries=self.retry_spin.value(),
             timeout=float(self.timeout_spin.value()),
-            build_map=self.build_map_chk.isChecked(), peer=dev,
+            build_map=True, peer=dev,
             stream=(dev.shared_stream() if dev is not None else None))
         self.worker.log_line.connect(self._append)
         self.worker.state.connect(self._on_state)
         self.worker.finished_run.connect(self._on_finished)
+        self.worker.finished.connect(self._on_worker_thread_finished)
         self.worker.start()
         self.runningChanged.emit(True)
 
@@ -1190,7 +1187,8 @@ class RechargePage(QWidget):
             self._set_row(row_idx, ok, row.get("seconds") or 0.0,
                           row.get("colli_dir") or "",
                           row.get("colli_cnt") or 0,
-                          row.get("reason") or "", nav_text=nav)
+                          row.get("reason") or "", nav_text=nav,
+                          fault_text=row.get("fault_text") or "")
             self.map_view.set_status(angle, dist, orient, ok)
             self.map_view.clear_current()
 
@@ -1202,21 +1200,29 @@ class RechargePage(QWidget):
         self.table.setItem(row, col, item)
 
     def _on_finished(self, ok, message, base):
+        self._last_run_ok = bool(ok)
+        self._last_run_message = message
+        self._last_run_base = base or ""
         self._report = base or ""
         self.start_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
-        self.table.setEnabled(True)
         self.map_view.clear_current()
         self._append("[结束] %s %s" % ("完成" if ok else "未完成", message))
         if base:
             self._append("[报告] %s" % base)
-        self.worker = None
+        # worker 引用等 QThread.finished 后再清, 避免线程运行中被析构
         self.runningChanged.emit(False)
-        if not ok and not base:
-            QMessageBox.critical(self, "回充测试启动失败", message)
+
+    def _on_worker_thread_finished(self):
+        self.worker = None
+        if (not getattr(self, "_last_run_ok", True)
+                and not getattr(self, "_last_run_base", "")):
+            QMessageBox.critical(
+                self, "回充测试启动失败",
+                getattr(self, "_last_run_message", ""))
 
     def _set_row(self, row, ok, seconds, colli_dir, colli_cnt, reason="",
-                 nav_text=None):
+                 nav_text=None, fault_text=""):
         nav = QTableWidgetItem(nav_text or ("通过" if ok else "失败"))
         # 超时不是导航失败, 结果列要直接显示「回充超时」(用户 2026-12-01)
         res_text = "通过" if ok else (TIMEOUT_REASON if reason == TIMEOUT_REASON
@@ -1227,7 +1233,8 @@ class RechargePage(QWidget):
                           (5, QTableWidgetItem("%.1f" % seconds)),
                           (6, QTableWidgetItem(colli_dir)),
                           (7, QTableWidgetItem(str(colli_cnt))),
-                          (8, QTableWidgetItem(reason))):
+                          (8, QTableWidgetItem(fault_text)),
+                          (9, QTableWidgetItem(reason))):
             item.setTextAlignment(Qt.AlignCenter)
             self.table.setItem(row, col, item)
 
@@ -1309,4 +1316,5 @@ class RechargePage(QWidget):
         self.colli_view.clear()
 
     def _append(self, text):
-        self.log.appendPlainText(text)
+        self.log.appendPlainText(
+            "[%s] %s" % (time.strftime("%H:%M:%S"), str(text)))

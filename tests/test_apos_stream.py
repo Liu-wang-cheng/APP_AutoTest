@@ -218,6 +218,96 @@ def test_service_read_once_prefers_pushed_values():
     assert svc.read_once(["/A"]) == {"/A": 5}
 
 
+def test_refresh_subscription_resends_upload_add_without_new_handle():
+    """用户 2026-12-04: 同句柄重发 PropertyUploadAdd 即可续期, 不换会话."""
+    stream = UploadStream()
+    sent = []
+
+    class _BP:
+        @staticmethod
+        def Init():
+            return object()
+
+        @staticmethod
+        def SetInt32(*a):
+            pass
+
+        @staticmethod
+        def SetObject(*a):
+            pass
+
+    class _Client:
+        AposSdkSendEvent = staticmethod(
+            lambda handle, event, root: sent.append((handle, event)) or 0)
+
+    stream._api = (_Client, _BP)
+    stream._handle = 7
+    stream._paths = ["/A", "/B"]
+    assert stream.refresh_subscription() is True
+    assert sent == [(7, b"/AposSystem/PropertyUploadAdd")]
+    assert stream._handle == 7          # 没有重建会话
+
+
+def test_refresh_subscription_requires_running_stream():
+    stream = UploadStream()
+    stream._paths = ["/A"]
+    assert stream.refresh_subscription() is False
+
+
+def test_watchdog_refreshes_before_restarting():
+    """断流先续期; 续期有效时不重建会话(用户 2026-12-04)."""
+    class _StaleStream(_FakeStream):
+        def __init__(self):
+            super().__init__({}, ts=0.0)
+            self.refreshed = 0
+            self.restarted = 0
+
+        def last_event(self):
+            return time.time() - 30
+
+        def refresh_subscription(self):
+            self.refreshed += 1
+            return True
+
+        def restart(self):
+            self.restarted += 1
+            return True
+
+    stream = _StaleStream()
+    svc = ParamService(_FakeClient(), ["/A"], stream=stream)
+    svc._watch_stream()
+    assert stream.refreshed == 1 and stream.restarted == 0
+
+
+def test_watchdog_restarts_after_two_refreshes_still_stale():
+    class _StaleStream(_FakeStream):
+        def __init__(self):
+            super().__init__({}, ts=0.0)
+            self.refreshed = 0
+            self.restarted = 0
+
+        def last_event(self):
+            return time.time() - 30
+
+        def refresh_subscription(self):
+            self.refreshed += 1
+            return True
+
+        def restart(self):
+            self.restarted += 1
+            return True
+
+    stream = _StaleStream()
+    svc = ParamService(_FakeClient(), ["/A"], stream=stream)
+    svc._watch_stream()
+    svc._watch_at = 0.0
+    svc._watch_stream()
+    assert stream.refreshed == 2 and stream.restarted == 0
+    svc._watch_at = 0.0
+    svc._watch_stream()
+    assert stream.restarted == 1
+
+
 def test_service_read_once_reads_system_paths_via_stream_handle():
     stream = _FakeStream({}, ts=0.0)
     svc = ParamService(_FakeClient(), ["/System/FirmwareInfo"], stream=stream)
