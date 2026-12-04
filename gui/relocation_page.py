@@ -8,17 +8,18 @@ from PySide6.QtCore import (QEvent, QObject, QPointF, QRectF, Qt, QThread,
 from PySide6.QtGui import (QBrush, QColor, QFont, QPainter, QPen, QPixmap,
                            QPolygonF)
 from PySide6.QtWidgets import (QGraphicsEllipseItem, QGraphicsItem,
-                               QGraphicsScene, QGraphicsView, QHBoxLayout,
-                               QLabel, QMessageBox, QPlainTextEdit,
-                               QPushButton, QSpinBox, QSplitter,
-                               QVBoxLayout, QWidget)
+                               QGraphicsPolygonItem, QGraphicsScene,
+                               QGraphicsView, QHBoxLayout, QLabel,
+                               QMessageBox, QPlainTextEdit, QPushButton,
+                               QSpinBox, QSplitter, QVBoxLayout, QWidget)
 
 from core.apos.map_data import fetch_map_isolated
 from core.apos.test_runtime import pick_shared_io
 from core.endurance import _acquire_lock, _release_lock
 from core.relocation import (NAV_RETRIES, NAV_TIMEOUT_S, POINT_COUNT,
-                             POSE_TOL_M, plan_points, run_relocation_test)
-from gui.map_picker import render_base, render_rooms
+                             POSE_TOL_M, _charger_mm, plan_points,
+                             run_relocation_test)
+from gui.map_picker import ChargerItem, render_base, render_rooms
 
 
 class _RelocMarker(QGraphicsEllipseItem):
@@ -86,8 +87,22 @@ class RelocMapView(QWidget):
         res = float(data["resolution"])
         x0, y0 = float(data["x_min"]), float(data["y_min"])
         self._w, self._h, self._res, self._x0, self._y0 = w, h, res, x0, y0
+        # 充电桩禁区(公共 map_data 已算好) + 闪电标志
+        zone = data.get("charger_zone") or []
+        if len(zone) >= 3:
+            poly = QPolygonF([self._mm_to_scene(x, y) for x, y in zone])
+            zi = QGraphicsPolygonItem(poly)
+            zi.setPen(QPen(QColor(13, 148, 136, 230), 0.6))
+            zi.setBrush(QBrush(QColor(13, 148, 136, 55)))
+            zi.setZValue(1)
+            self.scene.addItem(zi)
+        cp = _charger_mm(data.get("charger_pose"))
+        if cp:
+            p = self._mm_to_scene(cp[0], cp[1])
+            self.scene.addItem(ChargerItem(p.x(), p.y(), r=3))
         for i, (x, y) in enumerate(points or []):
             it = _RelocMarker(i, 6, self)
+            it.setZValue(10)
             it.setPos(self._mm_to_scene(x, y))
             it.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsMovable,
                        self._editable)
@@ -154,6 +169,7 @@ class RelocMapView(QWidget):
                     painter.drawPolygon(poly)
             finally:
                 painter.end()
+        # 充电桩禁区/图标在 set_map 里按场景坐标绘制(随缩放保持清晰)
         return img
 
     # ── 坐标换算/拖动 ─────────────────────────────────────────────

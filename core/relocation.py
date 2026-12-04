@@ -33,6 +33,7 @@ import sys
 import time
 from datetime import datetime
 
+from core.apos.charger_zone import charger_mm as _charger_mm
 from core.apos.faults import event_name, read_remote_fault_events
 from core.apos.map_data import (MAP_TAR_PATH, active_map_id, get_map_id,
                                 invalidate_shared_map, map_info, maps_info,
@@ -304,22 +305,6 @@ def _near_forbid(x_mm, y_mm, forbid_areas, margin_mm=300):
             if _dist_seg2(x_mm, y_mm, ax, ay, bx, by) <= m2:
                 return True
     return False
-
-
-def _charger_mm(charger_pose):
-    """充电桩坐标 -> 毫米; 支持 [x, y](米) / {x, y}(米)."""
-    try:
-        if isinstance(charger_pose, (list, tuple)) and len(charger_pose) >= 2:
-            return float(charger_pose[0]) * 1000.0, \
-                float(charger_pose[1]) * 1000.0
-        if isinstance(charger_pose, dict):
-            x = charger_pose.get("x", charger_pose.get("X"))
-            y = charger_pose.get("y", charger_pose.get("Y"))
-            if x is not None and y is not None:
-                return float(x) * 1000.0, float(y) * 1000.0
-    except (TypeError, ValueError):
-        pass
-    return None
 
 
 def _farthest_points(cands, k):
@@ -895,6 +880,13 @@ def _save_map_snapshot(base, map_data, mapid=""):
             "y_min": float(map_data.get("y_min") or 0),
             "grid": base64.b64encode(zlib.compress(grid)).decode("ascii"),
         }
+        # 充电桩位置/朝向 + 禁区多边形: 报告点位图要画充电桩禁区(用户 2026-12-04)
+        if map_data.get("charger_pose"):
+            obj["charger_pose"] = map_data.get("charger_pose")
+        if map_data.get("charger_phi") is not None:
+            obj["charger_phi"] = map_data.get("charger_phi")
+        if map_data.get("charger_zone"):
+            obj["charger_zone"] = map_data.get("charger_zone")
         seg = bytes(map_data.get("segment") or b"")
         seg_meta = map_data.get("segment_meta") or {}
         if seg and seg_meta:
@@ -1489,6 +1481,10 @@ def run_relocation_test(ip, count=POINT_COUNT, pose_tol=POSE_TOL_M,
         #   会和长期句柄抢 SDK 全局锁 —— 实测起图后第一次发事件就卡死在 SDK 日志
         #   (2026-11-30)。fetch_map() 会新开句柄，这里不能直接调。
         map_data, mapid, bkmap, can_pack = read_active_map(st, log=_log)
+        # 充电桩禁区已由 read_active_map 统一附加(页面/报告共用)
+        if map_data.get("charger_zone"):
+            _log("[准备] 充电桩禁区: %d 个顶点(配置)"
+                 % len(map_data["charger_zone"]))
         orig_fp = _map_fingerprint(map_data)
         #: 开跑时已注册的地图 ID 集合; 之后 maps_info 里出现新 ID = 真正换图/重建
         base_map_ids = {str(it.get("mapId"))
@@ -2779,8 +2775,9 @@ def _wait_dock_done(st, timeout=600.0, log=None):
     ★ 2026-12-01 实测: 回充到站但还没开始充电时, 状态会先出现
       `work_status_base_station`(基站任务中, 如对桩/集尘), 不能把它当成
       「已充电」——否则会在机器人没充上电时就 kill app_sweeper2 重启应用。
-    ★ 充电中/充满再要求电量比等待开始时上涨 1%(或该状态连续 2 分钟),
-      防止推送值过期造成误判; 烘干是到站后的终态任务, 直接视为可恢复。
+    ★ 充电中/充满只要状态连续保持 10 秒即可恢复(用户 2026-12-04);
+      电量比等待开始时上涨 1% 也可提前恢复; 烘干是到站后的终态任务,
+      直接视为可恢复。
     """
     end = time.time() + float(timeout)
     pct0 = _battery_pct(st)
@@ -2799,7 +2796,7 @@ def _wait_dock_done(st, timeout=600.0, log=None):
                 charging_since = time.time()
             rising = (pct is None or pct0 is None
                       or pct >= float(pct0) + 1.0 or pct >= 99.0)
-            if rising or time.time() - charging_since >= 120.0:
+            if rising or time.time() - charging_since >= 10.0:
                 if log:
                     log("[收尾] 机器人已进入充电(%s), 可恢复倾斜阈值"
                         % (("%.0f%%" % pct) if pct is not None else "电量未知"))

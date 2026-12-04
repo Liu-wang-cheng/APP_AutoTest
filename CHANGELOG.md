@@ -16,6 +16,16 @@
 - 到达精度日志兼容 `target_navigator` 与 `move_clean_navigator` 两种
   `cur_pose_` 格式，输出目标/到达/偏差。
 
+### 地图显示
+
+- **充电桩禁区**：地图读取统一附加充电桩禁区多边形（按机器人配置
+  `rectangle_back/trapezoid_front/charger_handle_radius_offset` 计算，
+  随 `charger_pose/phi` 旋转），重定位页、地图选择弹窗、Excel 点位图
+  统一显示；充电桩标志为绿色闪电圆。
+- 新增公共模块 `core/apos/charger_zone.py`（配置读取带 5 分钟缓存）。
+- 重定位收尾：确认充电从 120 秒改为 10 秒（充电状态连续 10 秒或电量
+  上涨 1% 即恢复倾斜阈值）。
+
 ### 名称
 
 - 应用显示名统一为「AP自动化测试平台」：主窗口标题、任务栏应用名、

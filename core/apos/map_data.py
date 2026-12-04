@@ -237,7 +237,18 @@ def read_active_map(st, log=None, need_pack_info=True, require_mapid=True):
         can_pack = bool(record_id) and str(record_id) == str(mapid)
     if not mapid and require_mapid:
         raise RuntimeError("读取当前地图 mapID 失败，无法重载地图")
+    # 充电桩禁区是地图显示的一部分: 统一在这里算好(用户 2026-12-04)
+    _attach_charger_zone(map_data, st)
     return map_data, mapid, bkmap, can_pack
+
+
+def _attach_charger_zone(map_data, st=None, ip=""):
+    """给地图补 charger_zone(页面/报告共用); 失败不影响读图."""
+    try:
+        from core.apos.charger_zone import attach_charger_zone
+        attach_charger_zone(map_data, st=st, ip=ip)
+    except Exception:
+        pass
 
 
 
@@ -424,10 +435,14 @@ def fetch_map(ip, timeout=8.0, attempts=2, stream=None):
         raise RuntimeError("地图正在读取中，请稍后重试")
     try:
         try:
-            return _fetch_map_apos(ip, timeout, stream=stream)
+            md = _fetch_map_apos(ip, timeout, stream=stream)
+            _attach_charger_zone(md, stream, ip)
+            return md
         except Exception as e:
             log.info("[地图] APOS 读取失败，回退 SSH: %s" % e)
-        return _fetch_map_ssh(ip, timeout, attempts)
+        md = _fetch_map_ssh(ip, timeout, attempts)
+        _attach_charger_zone(md, None, ip)
+        return md
     finally:
         _FETCH_LOCK.release()
 

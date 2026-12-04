@@ -17,6 +17,7 @@ sys.path.insert(0, BASE)
 from openpyxl import Workbook  # noqa: E402
 from openpyxl.worksheet.hyperlink import Hyperlink  # noqa: E402
 
+from core.apos.charger_zone import bolt_polygon  # noqa: E402
 from core.excel_report import ExcelReport as ER  # noqa: E402
 from core.relocation import reloc_stats  # noqa: E402
 from tools.report_common import (autofit as _autofit,  # noqa: E402
@@ -35,8 +36,26 @@ ROOM_COLORS = [
 ]
 SEG_SKIP = (0, 15, 255)            # 分割图里的非房间值
 FORBID_COLOR = (220, 38, 38)
+CHARGER_COLOR = (13, 148, 136)     # 充电桩: 与成功点绿色区分
+CHARGER_CLEAR_MM = 300             # 选点时排除充电桩周围 30cm
 DETAIL_COLS = 10
 SUMMARY_COLS = 10
+
+
+def _charger_xy(map_obj):
+    """充电桩坐标(米/毫米自适应) -> 毫米; 没有返回 None."""
+    cp = (map_obj or {}).get("charger_pose")
+    try:
+        if isinstance(cp, (list, tuple)) and len(cp) >= 2:
+            return float(cp[0]) * 1000.0, float(cp[1]) * 1000.0
+        if isinstance(cp, dict):
+            x = cp.get("x", cp.get("X"))
+            y = cp.get("y", cp.get("Y"))
+            if x is not None and y is not None:
+                return float(x) * 1000.0, float(y) * 1000.0
+    except (TypeError, ValueError):
+        pass
+    return None
 
 
 def _load_map_snapshot(path):
@@ -159,9 +178,28 @@ def render_map_png(map_obj, points, out):
                     width=max(2, int(scale * 0.7)), joint="curve")
         canvas = Image.alpha_composite(canvas, fo)
 
+    # 充电桩禁区(矩形底座 + 前部梯形, 与 AP 一致): 半透明填充 + 边框
+    zone = map_obj.get("charger_zone") or []
+    if len(zone) >= 3:
+        zl = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+        zd = ImageDraw.Draw(zl)
+        pts = [w2p(p[0], p[1]) for p in zone]
+        zd.polygon(pts, fill=CHARGER_COLOR + (70,))
+        zd.line(pts + [pts[0]], fill=CHARGER_COLOR + (255,),
+                width=max(2, int(scale * 0.7)), joint="curve")
+        canvas = Image.alpha_composite(canvas, zl)
     draw = ImageDraw.Draw(canvas)
+    charger = _charger_xy(map_obj)
+    if charger:
+        cx, cy = w2p(charger[0], charger[1])
+        r = max(9, int(scale * 3))
+        draw.ellipse([cx - r, cy - r, cx + r, cy + r],
+                     fill=CHARGER_COLOR, outline=(255, 255, 255), width=2)
+        # 白色闪电标志(与页面图标一致)
+        draw.polygon(bolt_polygon(cx, cy, r * 0.95), fill=(255, 255, 255))
     draw.text((12, max(6, int(scale * 1.2))),
-              "地图点位图  mapID %s  %dx%d  %.2fm/格  含房间分区/禁区"
+              "地图点位图  mapID %s  %dx%d  %.2fm/格  "
+              "含房间分区/禁区/充电桩禁区"
               % (map_obj.get("map_id") or "—", w, h, res),
               font=_map_font(max(18, int(scale * 5))), fill=(31, 41, 55))
     radius = max(10, int(scale * 4))
@@ -200,6 +238,14 @@ def render_map_png(map_obj, points, out):
                        fill=FORBID_COLOR + (80,),
                        outline=FORBID_COLOR + (255,))
         text = "禁区"
+        draw.text((lx + sw + 5, ly), text, font=lf, fill=(31, 41, 55))
+        bbox = draw.textbbox((0, 0), text, font=lf)
+        lx += sw + 5 + (bbox[2] - bbox[0]) + 24
+    if zone:
+        draw.rectangle([lx, ly + 2, lx + sw, ly + 2 + sw],
+                       fill=CHARGER_COLOR + (55,),
+                       outline=CHARGER_COLOR)
+        text = "充电桩禁区"
         draw.text((lx + sw + 5, ly), text, font=lf, fill=(31, 41, 55))
     canvas.convert("RGB").save(out)
     return out

@@ -7,12 +7,13 @@
 """
 from PySide6.QtCore import QPointF, QRect, QRectF, Qt, QTimer
 from PySide6.QtGui import (QColor, QFont, QFontMetricsF, QImage, QPainter,
-                           QPainterPath, QPen, QPixmap)
+                           QPainterPath, QPen, QPixmap, QPolygonF)
 from PySide6.QtWidgets import (QDialog, QGraphicsEllipseItem, QGraphicsItem,
-                               QGraphicsPixmapItem, QGraphicsRectItem,
-                               QGraphicsScene, QGraphicsView, QHBoxLayout,
-                               QLabel, QMessageBox, QPushButton,
-                               QSizePolicy, QVBoxLayout)
+                               QGraphicsPixmapItem, QGraphicsPolygonItem,
+                               QGraphicsRectItem, QGraphicsScene,
+                               QGraphicsView, QHBoxLayout, QLabel,
+                               QMessageBox, QPushButton, QSizePolicy,
+                               QVBoxLayout)
 
 from gui.widgets import NoWheelComboBox
 
@@ -537,6 +538,14 @@ class MapSelectorDialog(QDialog):
                     QRectF(sc[0], sc[2]).normalized())
                 rect.setPen(QPen(QColor(color), 2))
                 self.scene.addItem(rect)
+        zone = self.data.get("charger_zone") or []
+        if len(zone) >= 3:
+            poly = QPolygonF([self._mm_to_scene(x, y) for x, y in zone])
+            zi = QGraphicsPolygonItem(poly)
+            zi.setPen(QPen(QColor(13, 148, 136), 2))
+            zi.setBrush(QColor(13, 148, 136, 55))
+            zi.setZValue(1)
+            self.scene.addItem(zi)
         cp = self.data.get("charger_pose")
         if cp:
             p = self._mm_to_scene(cp[0] * 1000, cp[1] * 1000)
