@@ -22,6 +22,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib import parse, request
 
+from core.console import force_utf8_stdout
+
 ROOT = Path(__file__).resolve().parent.parent
 TOOL_NAME = "AP自动化测试平台"
 CST = timezone(timedelta(hours=8))
@@ -119,6 +121,7 @@ def post_json(url, payload, timeout=10):
 
 
 def main(argv=None):
+    force_utf8_stdout()      # CI(cp1252) 下打印中文不能崩
     ap = argparse.ArgumentParser()
     ap.add_argument("--version", required=True)
     ap.add_argument("--version-json", default=str(ROOT / "version.json"))

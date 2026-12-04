@@ -2202,31 +2202,33 @@ def run_relocation_test(ip, count=POINT_COUNT, pose_tol=POSE_TOL_M,
                     _pose_ok = _pose_valid_for(_dp, (tx, ty))
                     _dd = (pose_deviation_m(_dp, (tx, ty))
                            if _pose_ok else None)
-                    _abn = ""
                     if on_orig:
+                        _abn = ""
                         if not _pose_ok:
                             _abn = "位姿不可用/跳到原点"
                         elif _dd is not None and _dd > 3.0:
                             _abn = "原图位姿偏离目标 %.1fm" % _dd
-                    if _abn != diag_abnormal:
-                        _pos = (("(%.2f, %.2f)" % (_dp["X"], _dp["Y"]))
-                                if _pose_ok else "?")
-                        _dev = ("%.2fm" % _dd) if _dd is not None else "?"
-                        if _abn:
-                            _log("[点 %d] 重定位异常: %s, 地图=%s(%s) 位姿=%s "
-                                 "偏差=%s 匹配=%s task_done=%s 清扫路径=%s"
-                                 % (idx + 1, _abn, cur_map or "?",
-                                    "原图" if on_orig else "临时图", _pos,
-                                    _dev, parsed.get("match_pct"),
-                                    bool(parsed.get("task_done")),
-                                    clean_path_seen))
-                        else:
-                            _log("[点 %d] 重定位诊断: 位姿恢复正常, 地图=%s(%s) "
-                                 "位姿=%s 偏差=%s" % (
-                                     idx + 1, cur_map or "?",
-                                     "原图" if on_orig else "临时图",
-                                     _pos, _dev))
-                        diag_abnormal = _abn
+                        if _abn != diag_abnormal:
+                            _pos = (("(%.2f, %.2f)" % (_dp["X"], _dp["Y"]))
+                                    if _pose_ok else "?")
+                            _dev = (("%.2fm" % _dd) if _dd is not None
+                                    else "?")
+                            if _abn:
+                                _log("[点 %d] 重定位异常: %s, 地图=%s(原图) "
+                                     "位姿=%s 偏差=%s 匹配=%s task_done=%s "
+                                     "清扫路径=%s"
+                                     % (idx + 1, _abn, cur_map or "?", _pos,
+                                        _dev, parsed.get("match_pct"),
+                                        bool(parsed.get("task_done")),
+                                        clean_path_seen))
+                            else:
+                                _log("[点 %d] 重定位诊断: 位姿恢复正常, "
+                                     "地图=%s(原图) 位姿=%s 偏差=%s"
+                                     % (idx + 1, cur_map or "?", _pos, _dev))
+                            diag_abnormal = _abn
+                    else:
+                        # 临时图坐标系不同, 不判定位姿; 静默复位异常标记
+                        diag_abnormal = ""
                 if lines:
                     parse_relocation_logs(lines, parsed)
                     for ln in lines:

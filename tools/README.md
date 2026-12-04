@@ -21,6 +21,7 @@
 
 | 脚本 | 什么场景用 |
 |---|---|
+| `make_shortcut.py` | 手动: 创建/更新“AP自动化测试平台”桌面快捷方式(程序文件仍叫 AutoTest.exe, 仅为不改 OTA) |
 | `dump_screen_texts.py` | 真机: 把当前屏幕的无障碍树文本 + OCR 文本全打出来(写用例/定断言前先看页面上到底有什么) |
 | `recapture_template.py` | 真机: 从当前屏幕裁模板图(`Test_cases/<组>/templates/`) |
 | `check_templates.py` | 离线: 扫用例引用的模板图是否都存在(改名/挪目录后快速自查) |

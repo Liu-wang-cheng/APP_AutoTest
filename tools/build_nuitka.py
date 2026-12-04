@@ -47,6 +47,28 @@ def _rm(path):
             pass
 
 
+def _version_text():
+    try:
+        with open(os.path.join(ROOT, "VERSION"), encoding="utf-8") as f:
+            return f.read().strip()
+    except Exception:
+        return ""
+
+
+def _app_metadata_args():
+    """exe 版本资源(用户 2026-12-04): 资源管理器/任务管理器显示新名称.
+
+    ★ 只改显示名, 文件名保持 AutoTest.exe(OTA 兼容); 版本号必须是
+      "1.2.3" 这类纯数字段。
+    """
+    ver = _version_text()
+    args = ["--product-name=AP自动化测试平台",
+            "--file-description=AP自动化测试平台"]
+    if ver:
+        args += ["--product-version=" + ver, "--file-version=" + ver]
+    return args
+
+
 def build_nuitka():
     _rm(DIST_NUITKA)
     icon = os.path.join(ROOT, "gui", "assets", "app_icon.ico")
@@ -102,6 +124,7 @@ def build_nuitka():
             args.append("--include-data-file=%s=%s" % (src, dst))
     if os.path.isfile(icon):
         args.append("--windows-icon-from-ico=" + icon)
+    args += _app_metadata_args()
     # adbutils 的 adb.exe / AdbWin*.dll 是二进制数据, include-package-data
     # 只带走了 README, 必须显式整目录带上, 否则真机测试起不来 adb。
     adb_bin = os.path.join(sysconfig.get_paths()["purelib"],
@@ -132,6 +155,7 @@ def build_launcher():
     ]
     if os.path.isfile(icon):
         args.append("--windows-icon-from-ico=" + icon)
+    args += _app_metadata_args()
     args.append(os.path.join(ROOT, "tools", "nuitka_launcher.py"))
     _run(args)
 

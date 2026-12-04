@@ -121,7 +121,8 @@ def test_app_entry_also_guards_stdout_encoding():
     assert "force_utf8_stdout" in src, "gui/main.py 没有做输出编码兜底"
     for script in ("check_compat.py", "release.py", "verify_package.py",
                    "verify_release.py", "verify_update_download.py",
-                   "check_render.py"):
+                   "check_render.py", "notify_release.py",
+                   "make_shortcut.py"):
         text = open(os.path.join(ROOT, "tools", script), encoding="utf-8").read()
         assert "force_utf8_stdout" in text, f"tools/{script} 没有做输出编码兜底"
 
@@ -141,6 +142,22 @@ def test_每个工具脚本都在_tools_README_里登记():
     assert not missing, (
         f"这些脚本没在 tools/README.md 里登记用途: {missing} —— "
         "请在对应小节补一行(自动流程调用 / 手动排查用)")
+
+
+def test_make_shortcut_spec_uses_existing_exe(tmp_path):
+    from tools import make_shortcut
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "AutoTest.exe").write_bytes(b"MZ")
+    exe, link = make_shortcut.shortcut_spec(str(app), str(tmp_path))
+    assert exe == str(app / "AutoTest.exe")
+    assert link == str(tmp_path / ("AP自动化测试平台.lnk"))
+
+
+def test_make_shortcut_spec_rejects_missing_exe(tmp_path):
+    from tools import make_shortcut
+    with pytest.raises(FileNotFoundError):
+        make_shortcut.shortcut_spec(str(tmp_path), str(tmp_path))
 
 
 def test_prune_releases_selection_keeps_newest_and_current():
