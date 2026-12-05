@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from core.relocation import (_wait_dock_done, judge_cleaning_resume,
+from core.relocation import (judge_cleaning_resume,
                              judge_relocation, parse_relocation_logs,
                              relocation_method, render_report, room_id_at,
                              sample_points)
@@ -445,47 +445,6 @@ def test_relocation_page_shows_map_and_markers(qapp):
     assert marker.brush().color().name() == "#16a34a"
 
 
-class _DockStream:
-    """只给状态/电量两条属性的假推送流。"""
-
-    def __init__(self, status, pcts):
-        self.status = status
-        self.pcts = list(pcts)
-
-    def values(self):
-        pct = self.pcts.pop(0) if len(self.pcts) > 1 else self.pcts[0]
-        vals = {"/CleanTask/CleanAppStatus": {"CleanAppStatus": self.status}}
-        if pct is not None:
-            vals["/BatteryBattery/BatteryLevel"] = pct
-        return vals
-
-
-def _no_sleep(monkeypatch):
-    import core.relocation as reloc
-    monkeypatch.setattr(reloc.time, "sleep", lambda *_: None)
-
-
-def test_wait_dock_done_ignores_base_station(monkeypatch):
-    """回充到站但没开始充电('基站任务中')不能当成已充电(2026-12-01 实测)。"""
-    _no_sleep(monkeypatch)
-    st = _DockStream("work_status_base_station", [24.0])
-    assert _wait_dock_done(st, timeout=0.05) is False
-
-
-def test_wait_dock_done_accepts_dry_mop(monkeypatch):
-    """烘干是到站后的终态任务, 可直接恢复阈值(用户 2026-12-01)。"""
-    _no_sleep(monkeypatch)
-    st = _DockStream("work_status_dry_mop", [24.0])
-    assert _wait_dock_done(st, timeout=0.05) is True
-
-
-def test_wait_dock_done_accepts_charging_with_rising_battery(monkeypatch):
-    """充电中且电量比等待开始时上涨 1% → 确认真正在充电。"""
-    _no_sleep(monkeypatch)
-    st = _DockStream("work_status_charging", [24.0, 25.0])
-    assert _wait_dock_done(st, timeout=0.05) is True
-
-
 def test_render_map_png_marks_points(tmp_path):
     from tools.relocation_report import render_map_png
     grid = bytes([127] * 20 + [255] * 20)      # 10x4: 上半未知/下半可走
@@ -556,7 +515,7 @@ def test_relocation_page_points_draggable_and_start_uses_them(qapp):
     assert view._scene_to_mm(QPointF(scene_pt.x(), scene_pt.y())) == (300, 220)
     view._markers[0][0].setPos(scene_pt)        # 模拟拖动
     assert page._points[0] == (300, 220)
-    assert page.tilt_spin.value() == 15          # 倾斜阈值可编辑, 默认 15°
+    assert not hasattr(page, "tilt_spin"), "倾斜阈值控件已移除"
 
 
 def test_relocation_page_swap_moves_marker(qapp):
@@ -603,3 +562,20 @@ def test_sweeper_pid_returns_none_when_missing(monkeypatch):
     from core import relocation as reloc
     monkeypatch.setattr(reloc, "_ssh_run", lambda *a, **k: "")
     assert reloc._sweeper_pid("1.2.3.4") is None
+
+
+def test_prepare_waits_for_charge_before_stopping_back_charge(monkeypatch):
+    """电量守卫必须先于“结束回充”清理。
+
+    先停回充会把状态变成 idle, 守卫按“非充电不看电量”直接放行,
+    低电机器人就会带着 15% 开测(2026-12-04 审查发现)。
+    """
+    import core.relocation as reloc
+    calls = []
+    monkeypatch.setattr(reloc, "wait_ready_before_test",
+                        lambda *a, **k: calls.append("guard"))
+    monkeypatch.setattr(reloc, "_cleanup_running_tasks",
+                        lambda *a, **k: calls.append("cleanup"))
+    reloc._prepare_test_start(object(), object(), lambda _m: None,
+                              lambda: False)
+    assert calls == ["guard", "cleanup"]

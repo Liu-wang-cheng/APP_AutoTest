@@ -243,8 +243,7 @@ class RelocWorker(QThread):
     finished_run = Signal(bool, str, str)      # 完成/摘要/结果目录
 
     def __init__(self, ip, count, pose_tol, nav_timeout, nav_retries,
-                 parent=None, peer=None, targets=None, tilt_boost_deg=15,
-                 stream=None):
+                 parent=None, peer=None, targets=None, stream=None):
         super().__init__(parent)
         self._ip = ip
         self._count = count
@@ -254,7 +253,6 @@ class RelocWorker(QThread):
         self._peer = peer
         self._targets = ([(int(x), int(y)) for x, y in targets]
                          if targets else None)
-        self._tilt = int(tilt_boost_deg)
         self._stream = stream
         self._stop = threading.Event()
 
@@ -287,7 +285,7 @@ class RelocWorker(QThread):
                 nav_timeout=self._nav_timeout, nav_retries=self._retries,
                 log_fn=self.log_line.emit, stop_event=self._stop,
                 on_state=self.state.emit, targets=self._targets,
-                tilt_boost_deg=self._tilt, stream=use_stream, mcu=use_mcu)
+                stream=use_stream, mcu=use_mcu)
             summary = ("通过 %s / 失败 %s / 跳过 %s，通过率 %.1f%%"
                        % (result.get("passed", 0), result.get("failed", 0),
                           result.get("skipped", 0),
@@ -368,15 +366,6 @@ class RelocationPage(QWidget):
         self.plan_btn.clicked.connect(self.plan_map)
         head.addWidget(self.plan_btn)
         head.addSpacing(8)
-        head.addWidget(QLabel("倾斜阈值"))
-        self.tilt_spin = QSpinBox()
-        self.tilt_spin.setRange(10, 30)
-        self.tilt_spin.setValue(15)
-        self.tilt_spin.setSuffix(" °")
-        self.tilt_spin.setToolTip(
-            "测试前把「启动任务倾斜保护阈值」临时提升到该角度，测试结束后"
-            "恢复原值；机器人当前值已经是该角度或更高则不修改")
-        head.addWidget(self.tilt_spin)
         self.start_btn = QPushButton("开始")
         self.start_btn.setObjectName("runBtn")
         self.start_btn.clicked.connect(self.start)
@@ -466,7 +455,6 @@ class RelocationPage(QWidget):
         self.stop_btn.setEnabled(True)
         self.plan_btn.setEnabled(False)
         self.count_spin.setEnabled(False)
-        self.tilt_spin.setEnabled(False)
         self.map_view.set_editable(False)
         self.status.setText("准备中…")
         shared = None
@@ -478,8 +466,7 @@ class RelocationPage(QWidget):
         self.worker = RelocWorker(
             ip, len(targets) if targets else self.count_spin.value(),
             POSE_TOL_M, NAV_TIMEOUT_S, NAV_RETRIES, parent=self,
-            peer=self.device, targets=targets,
-            tilt_boost_deg=self.tilt_spin.value(), stream=shared)
+            peer=self.device, targets=targets, stream=shared)
         self.worker.log_line.connect(self._append_log)
         self.worker.state.connect(self._on_state)
         self.worker.finished_run.connect(self._on_done)
@@ -635,7 +622,6 @@ class RelocationPage(QWidget):
         self.stop_btn.setEnabled(False)
         self.plan_btn.setEnabled(True)
         self.count_spin.setEnabled(True)
-        self.tilt_spin.setEnabled(True)
         self.map_view.set_editable(True)
         self.status.setText(summary)
         self.runningChanged.emit(False)

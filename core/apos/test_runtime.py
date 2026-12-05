@@ -142,6 +142,20 @@ def poke_stream(st, paths, state, interval=None):
         return False
 
 
+def start_preserve(st, ip, paths):
+    """重建订阅并保留 auto_restart 标志, 返回是否成功.
+
+    ★ 不能直接调 st.start(..., preserve=True): _start 会把 _auto_restart
+      重置成 False, 看门狗线程下一轮就退出(2026-12-04 审查)。
+    """
+    try:
+        return bool(st.start(
+            ip, paths, preserve=True,
+            auto_restart=bool(getattr(st, "_auto_restart", False))))
+    except Exception:
+        return False
+
+
 def keepalive(st, state, log_fn, ip, paths):
     """推送流看门狗: 断了重新 Init; AP 共存时退避更久."""
     ap = autopack_running()
@@ -186,14 +200,11 @@ def keepalive(st, state, log_fn, ip, paths):
     for delay in delays:
         if delay:
             time.sleep(delay)
-        try:
-            if st.start(ip, _merge_paths(paths, st), preserve=True):
-                state["next_try"] = 0.0
-                state["since"] = time.time()
-                log_fn("[推送] 数据流已重新订阅")
-                return True
-        except Exception:
-            pass
+        if start_preserve(st, ip, _merge_paths(paths, st)):
+            state["next_try"] = 0.0
+            state["since"] = time.time()
+            log_fn("[推送] 数据流已重新订阅")
+            return True
     cooldown = 60 if ap else 30
     state["next_try"] = time.time() + cooldown
     err = str(getattr(st, "last_error", "") or "")

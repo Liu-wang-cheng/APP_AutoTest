@@ -370,7 +370,7 @@ def test_keepalive_logs_success():
         def last_event(self):
             return 0
 
-        def start(self, ip, paths, preserve=False):
+        def start(self, ip, paths, preserve=False, auto_restart=False):
             return True
 
     state = {}
@@ -419,7 +419,7 @@ def test_keepalive_restarts_after_grace_expires(monkeypatch):
         def last_event(self):
             return 0          # 订阅很久了仍然一条推送都没有
 
-        def start(self, ip, paths, preserve=False):
+        def start(self, ip, paths, preserve=False, auto_restart=False):
             return True
 
     state = {"since": _t.time() - 100}

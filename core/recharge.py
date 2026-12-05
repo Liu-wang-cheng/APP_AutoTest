@@ -14,7 +14,6 @@
 """
 import json
 import math
-import re
 from collections import deque
 import os
 import threading
@@ -26,18 +25,18 @@ from core.apos.map_data import (active_map_id, invalidate_shared_map,
 from core.apos.faults import event_name, fault_event_from_log_line
 from core.area_clean_nav import navigate_area_clean, parse_nav_pose
 from core.apos.service import ParamService
-from core.apos.status import (CLEAN_STATUSES, SUCCESS_STATUSES, is_success,
+from core.apos.status import (SUCCESS_STATUSES, is_success,
                               status_label)
 from core.apos.test_runtime import close_test_io, keepalive, open_test_io
 from core.charge_guard import (battery_pct, is_low_battery_recharge,
                                wait_charge_to, wait_ready_before_test)
 from core.driver import BASE_DIR, REPORT_SUBDIRS, unique_path
 from core.logger import get_logger
-from core.relocation import (POINT_SIDE_MM, _forbid_areas,
+from core.relocation import (_forbid_areas,
                              _grid_free, _grid_world_mm, _in_forbid, _load_map,
                              _pack_full_bkmap, _save_current_map, _ssh_close,
-                             _ssh_get, _stop_clean_idle, _sweeper_pid,
-                             _wait_idle, point_area_entry)
+                             _ssh_get, _stop_clean_idle,
+                             _wait_idle)
 
 ANGLES = (0, 45, 90, 135, 180)
 DISTS = (1.0, 2.0)
@@ -66,16 +65,10 @@ COLLI_PATHS = (
     ("右前", "/KeyColliFrontRight/WorkState"),
 )
 
-#: 导航到点容差(m)
-NAV_TOL_M = 0.25
 #: 点位距离统一加 0.2m: 避免目标落进充电桩本体(桩宽 20+cm)
 CHARGER_OFFSET_M = 0.20
 #: 0°/180° 贴墙点再向房间内侧移动 0.2m
 WALL_INWARD_M = 0.20
-#: 划区清扫的到点判定半径(m)
-AREA_ARRIVE_M = 0.10
-#: 导航单次等待上限(s)
-NAV_TIMEOUT_S = 120.0
 #: 除「等待到达区域」外的操作步骤间隔(s): 避免指令下发过快
 STEP_GAP_S = 3.0
 #: 回充失败事件(7809 调试流): 命中即判本点回充失败
@@ -382,13 +375,6 @@ def pack_dedicated_backup(ip, log, st=None, mapid=None):
     return DEDICATED_BKMP
 
 
-def remove_dedicated_backup(ip, log):
-    """测试结束删除专用图备份(只删我们自己的文件)."""
-    if _ssh_ok(ip, "rm -f %s" % DEDICATED_BKMP):
-        log("[地图] 已删除回充专用图备份")
-        return True
-    log("[地图] 删除回充专用图备份失败: %s" % DEDICATED_BKMP)
-    return False
 
 
 def _map_created_key(item, index):
@@ -442,7 +428,8 @@ def upload_dedicated_map(st, svc, log, stopped=None):
     cur = str(active_map_id(st) or "")
     if cur:
         log("[地图] 删除当前地图 %s 后加载专用图" % cur)
-        _delete_current_map(st, log)
+        if not _delete_current_map(st, log):
+            log("[地图] 删除当前地图未确认, 继续尝试上传专用图")
     for attempt in (1, 2):
         try:
             st.post_event("/event/map_manager", "upload_bkmap",
@@ -455,7 +442,10 @@ def upload_dedicated_map(st, svc, log, stopped=None):
             if stopped is not None and stopped.is_set():
                 return ""
             mid = str(active_map_id(st) or "")
-            if mid:
+            # ★ "0"/"" 是固件删除后的空图(见 _delete_current_map), 不能当
+            #   上传成功; 也不能认可删除前的旧 mapID, 否则专用图没加载就
+            #   当作恢复完成, 后续按错误地图算点位(2026-12-04 审查)。
+            if mid and mid != "0" and mid != cur:
                 invalidate_shared_map()
                 _wait_idle(st, 10.0, flag)
                 log("[地图] 已从备份恢复专用图, mapID=%s" % mid)
@@ -571,17 +561,8 @@ def point_xy(base, angle_deg, dist_m):
             y0 + float(dist_m) * math.sin(h))
 
 
-def orient_heading(base, angle_deg, orient_delta_deg):
-    """该用例需要的车头朝向(弧度): 前=背离基站, 左/右=再转 ±90°。"""
-    phi = float(base.get("Phi") or 0)
-    return (phi + math.radians(float(angle_deg) - 90.0)
-            + math.radians(float(orient_delta_deg)))
 
 
-def pre_point(target, heading, back_m=0.6):
-    """到点前的预置点: 让最后一段导航沿期望车头方向走。"""
-    return (float(target[0]) - float(back_m) * math.cos(heading),
-            float(target[1]) - float(back_m) * math.sin(heading))
 
 
 def reachable_cells(map_data, start_xy):
@@ -638,7 +619,7 @@ def reachable_cells(map_data, start_xy):
 
 def nearest_free_point(map_data, xy, max_m=1.0, radius_cells=2,
                        reachable=None):
-    """把理想点位吸附到地图内最近的可通行格(127 且非禁区).
+    """把理想点位吸附到地图内最近的可通行格(1..126 且非禁区).
 
     返回世界坐标(m)或 None; 找不到说明该方向在墙外/禁区, 本点不应导航。
     """
@@ -756,14 +737,6 @@ def target_xy(map_data, base, angle, dist):
                   float(base["Y"]))
     xy, back_m = pull_back_to_free(map_data, anchor, raw)
     return xy, back_m, raw
-
-
-def pose_distance_m(pose, xy):
-    try:
-        return math.hypot(float(pose.get("X")) - float(xy[0]),
-                          float(pose.get("Y")) - float(xy[1]))
-    except (TypeError, ValueError):
-        return None
 
 
 # ── 运行时辅助 ───────────────────────────────────────────────────
@@ -888,30 +861,8 @@ def _read_colli(st):
 _STATUS_READ_AT = 0.0
 
 
-def _carrier_mode(st):
-    value = st.values().get("/Carrier/CarrierWorkMode")
-    text = str(value or "")
-    if text:
-        return text
-    try:
-        data = st.read(["/Carrier/CarrierWorkMode"], timeout_ms=1000) or {}
-    except Exception:
-        return ""
-    return str(data.get("/Carrier/CarrierWorkMode") or "")
 
 
-def wait_carrier_normal(st, svc, timeout=5.0):
-    """切底盘 NORMAL 并等**实际模式**生效(否则导航 WaitCarrierInMode 失败)."""
-    try:
-        svc.set_carrier_work_mode("CARRIER_WORK_NORMAL")
-    except Exception:
-        pass
-    end = time.time() + max(0.0, float(timeout))
-    while time.time() < end:
-        if _carrier_mode(st) == "CARRIER_WORK_NORMAL":
-            return True
-        time.sleep(0.2)
-    return False
 
 
 def _status_text(st):
@@ -936,237 +887,16 @@ def _status_text(st):
     return text
 
 
-def _undock_if_needed(st, svc, ip, log, stopped):
-    """在桩/任务中时下桩; 用 move_leave_charger 节点(厂商回放确认).
-
-    move_leave_charger 会处理轮子抬升/离桩，比 start_total_clean 再 stop
-    更可靠；之前用清扫离桩后导航常因轮子抬升机构未复位而 PATHFOLLOW 失败。
-    """
-    s = _status_text(st)
-    if s in ("work_status_charging", "work_status_full_charging",
-             "work_status_base_station", "work_status_dry_mop",
-             "work_status_collect_dust", "work_status_wash_mop"):
-        log("[导航] 机器人在桩上(%s), 用定点区域清扫下桩"
-            % (status_label(s) or s))
-        # 下桩清扫只扫地, 不出水/不拖地, 避免触发洗拖布
-        try:
-            mode_ok = bool(svc.set_clean_mode("sweepOnly"))
-        except Exception:
-            mode_ok = False
-        log("[导航] 清扫模式=仅扫(%s)" % mode_ok)
-        pid = _sweeper_pid(ip)
-        base_pose = _read_base_pose(st) or _read_pose(st)
-        # 用户要求: 下桩清扫点放在「基站前方 1m、90°方位」, 让清扫任务
-        # 把机器人带离充电桩, 而不是围着桩原地扫
-        front_xy = point_xy(base_pose, 90.0, 1.0) if base_pose else None
-        if front_xy is None:
-            p0 = _read_pose(st) or {}
-            front_xy = (float(p0.get("X") or 0), float(p0.get("Y") or 0))
-        center = (int(round(front_xy[0] * 1000)),
-                  int(round(front_xy[1] * 1000)))
-        log("[导航] 下桩清扫点: 基站前方 1m 90° → (%.2f, %.2f)"
-            % front_xy)
-        entry = point_area_entry(center, side=POINT_SIDE_MM, count=1)
-        started = False
-        if entry:
-            started = bool(svc.set_area_info([entry]))
-            _sleep(0.8, stopped)
-            started = bool(started and svc.start_area_clean([9001]))
-        if not started:
-            log("[导航] 定点清扫下桩下发失败, 退回总清扫")
-            try:
-                svc.start_total_clean()
-            except Exception:
-                pass
-        t0 = time.time()
-        left = False
-        while time.time() - t0 < 25.0:
-            if stopped is not None and stopped.is_set():
-                return pid
-            cur = _status_text(st)
-            p = _read_pose(st)
-            dist = pose_distance_m(p, (float(base_pose.get("X") or 0),
-                                       float(base_pose.get("Y") or 0))) \
-                if base_pose else 0.0
-            if cur in CLEAN_STATUSES and (dist is None or dist >= 0.35):
-                left = True
-                break
-            _sleep(0.5, stopped)
-        log("[导航] 定点清扫下桩%s, 当前: %s"
-            % ("完成" if left else "未确认", status_label(_status_text(st))
-               or _status_text(st)))
-        _sleep(3, stopped)
-        _stop_clean_idle(st, svc, 25.0, _stop_flag(stopped))
-        t0 = time.time()
-        while time.time() - t0 < 20.0:
-            if stopped is not None and stopped.is_set():
-                return pid
-            if _status_text(st) in ("work_status_idle",
-                                    "work_status_dormant"):
-                break
-            _sleep(0.5, stopped)
-        try:
-            svc.clear_area_info()
-        except Exception:
-            pass
-        log("[导航] 已停止清扫转空闲, 当前: %s"
-            % (status_label(_status_text(st)) or _status_text(st)))
-        return pid
-    if s and s not in ("work_status_idle", "work_status_dormant"):
-        _stop_clean_idle(st, svc, 20.0, _stop_flag(stopped))
-    return _sweeper_pid(ip)
 
 
-def _navigate(st, svc, ip, xy, log, stopped, pid=None, mcu=None):
-    """move_target 导航到单个世界坐标; 返回是否到达。"""
-    if stopped is not None and stopped.is_set():
-        return False
-    # 只切底盘工作模式(已验证的旧逻辑)。不要额外切 manual_mode:
-    # 该事件在当前固件上会让 navigator 接收指令但不驱动底盘。
-    # 先取 PID(SSH 有耗时), 再切底盘模式并立刻下发导航 —— 中间隔太久
-    # 空闲任务会把 CARRIER_WORK_NORMAL 又改回 IDLE, 机器人就不动
-    if pid is None:
-        pid = _sweeper_pid(ip)
-    if pid is None:
-        log("[导航] 取不到 app_sweeper2 进程号")
-        return False
-    mode_ok = wait_carrier_normal(st, svc, timeout=5.0)
-    sent = st.post_event(
-        "/event/move_manager", "navigator_start_node",
-        {"node_name": "move_target", "process_id": int(pid),
-         "x": int(round(float(xy[0]) * 1000)),
-         "y": int(round(float(xy[1]) * 1000))})
-    log("[导航] 底盘工作模式=%s, app_sweeper2 pid=%s, 目标=(%.2f, %.2f)"
-        % ("NORMAL" if mode_ok else "设置失败", pid, xy[0], xy[1]))
-    if not sent:
-        log("[导航] move_target 下发失败")
-        return False
-    t0 = time.time()
-    last_nav_log = time.time()
-    node_done = False
-    nav_pose = None
-    try:
-        while time.time() - t0 < NAV_TIMEOUT_S:
-            if stopped is not None and stopped.is_set():
-                return False
-            time.sleep(0.5)
-            pose = _read_pose(st)
-            dev = pose_distance_m(pose, xy)
-            if dev is not None and dev <= NAV_TOL_M:
-                return True
-            # 监听导航节点内部日志: 记录它自己的位姿/目标, 节点结束立即退出
-            if mcu is not None:
-                for _ts, line in mcu.log_since(last_nav_log):
-                    low = line.lower()
-                    m = re.search(
-                        r"cur_pose_\s*=\s*\(([-\d.]+),\s*([-\d.]+),"
-                        r"\s*([-\d.]+)\)", line)
-                    if m:
-                        nav_pose = (float(m.group(1)), float(m.group(2)))
-                    if "cur_pose_" in line or "target =" in low:
-                        log("[导航] 节点: %s" % line.strip()[:180])
-                    if "navigator_node_done" in low:
-                        node_done = True
-                last_nav_log = time.time()
-            # APOS 的 GetSlamPose 有时停在 (0,0,0), 以导航节点自己的位姿为准
-            if nav_pose is not None:
-                nd = pose_distance_m({"X": nav_pose[0], "Y": nav_pose[1]}, xy)
-                if nd is not None and nd <= NAV_TOL_M:
-                    log("[导航] 节点位姿到达目标: (%.2f, %.2f)"
-                        % nav_pose)
-                    return True
-            if node_done:
-                log("[导航] 节点已结束但未到目标: 实际=(%.2f, %.2f), "
-                    "目标=(%.2f, %.2f)"
-                    % (nav_pose[0] if nav_pose else float(pose.get("X") or 0),
-                       nav_pose[1] if nav_pose else float(pose.get("Y") or 0),
-                       xy[0], xy[1]))
-                return False
-            s = _status_text(st)
-            if s == "work_status_error":
-                log("[导航] 中断: %s" % (status_label(s) or s))
-                return False
-            # 刚离桩时可能瞬间进入回充节点, 给导航前 10 秒接管机会;
-            # 超过 10 秒仍在回充才判失败
-            if (s in ("work_status_back_charge",
-                      "work_status_back_charge_pause")
-                    and time.time() - t0 > 10.0):
-                log("[导航] 中断: %s" % (status_label(s) or s))
-                return False
-    finally:
-        try:
-            st.post_event("/event/move_manager", "navigator_stop",
-                          {"node_name": "move_target"})
-        except Exception:
-            pass
-    log("[导航] 超时未到达 (%.2f, %.2f)" % xy)
-    return False
 
 
-def _heading_error_deg(pose, heading):
-    """当前位姿 Phi 与目标朝向的偏差(度, -180~180)。"""
-    try:
-        cur = float(pose.get("Phi") or 0.0)
-    except (TypeError, ValueError):
-        return None
-    if not pose.get("Result"):
-        return None
-    err = math.degrees(float(heading) - cur)
-    while err > 180.0:
-        err -= 360.0
-    while err < -180.0:
-        err += 360.0
-    return err
 
 
 # 兼容旧测试/调用: 位姿解析已抽到公共导航模块
 _parse_nav_pose = parse_nav_pose
 
 
-def _navigate_case(st, svc, ip, base, angle, dist, orient_delta,
-                   retries, log, stopped, target=None, pre=None, pid=None,
-                   mcu=None):
-    """导航到点位: 优先直接去目标点, 朝向不满足才用预置点修正.
-
-    预置点只在目标点到达后车头朝向偏差过大时使用; 不再默认先走预置点,
-    避免预置点落在基站/桩体附近导致导航直接结束。
-    返回 (是否到达, 实际朝向偏差角度或 None)。
-    """
-    if target is None:
-        target = point_xy(base, angle, dist)
-    heading = orient_heading(base, angle, orient_delta)
-    if pre is None:
-        pre = pre_point(target, heading)
-
-    def _arrived():
-        pose = _read_pose(st)
-        err = _heading_error_deg(pose, heading)
-        return True, err
-
-    for attempt in range(1, max(1, int(retries)) + 1):
-        if stopped is not None and stopped.is_set():
-            return False, None
-        # 1) 直接导航目标点
-        if _navigate(st, svc, ip, target, log, stopped, pid=pid, mcu=mcu):
-            ok, err = _arrived()
-            if err is None or abs(err) <= 35.0 or pre == target:
-                return ok, err
-            # 2) 朝向偏差大: 走预置点再回目标点修正
-            log("[导航] 朝向偏差较大, 用预置点修正")
-            if _navigate(st, svc, ip, pre, log, stopped, pid=pid, mcu=mcu) \
-                    and _navigate(st, svc, ip, target, log, stopped, pid=pid, mcu=mcu):
-                _ok, err2 = _arrived()
-                if err2 is not None and abs(err2) < abs(err):
-                    err = err2
-            return ok, err
-        # 3) 目标点直接导航失败: 尝试预置点绕行
-        if _navigate(st, svc, ip, pre, log, stopped, pid=pid, mcu=mcu) \
-                and _navigate(st, svc, ip, target, log, stopped, pid=pid, mcu=mcu):
-            log("[导航] 直接到点失败, 经预置点到达(朝向可能不满足)")
-            return _arrived()
-        log("[导航] 第 %d/%d 次到点失败, 重试" % (attempt, retries))
-        _sleep(2, stopped)
-    return False, None
 
 
 # ── 执行器 ──────────────────────────────────────────────────────

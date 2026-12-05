@@ -20,6 +20,7 @@ import shutil
 import time
 from datetime import datetime
 
+from core.apos.file_data import unwrap_file_data
 from core.apos.faults import (event_name, fault_event_from_log_line,
                               read_remote_fault_events)
 from core.apos.status import (CHARGING_STATUSES, CLEAN_STATUSES,
@@ -31,6 +32,7 @@ from core.apos.test_runtime import (battery as _battery,
                                     battery_vol as _battery_vol,
                                     keepalive as _keepalive,
                                     open_test_io,
+                                    start_preserve,
                                     status as _status,
                                     stream_fresh as _stream_fresh)
 from core.driver import (BASE_DIR, REPORT_SUBDIRS, split_texts,
@@ -1479,8 +1481,8 @@ def run_endurance(ip, mode="sweepOnly", fan_level=4, water_level=0,
 
         # 机器人当前的低电回充阈值（配置 start_clean_from_chg_bat_value）
         try:
-            raw = st.read_file(
-                "/data/bin/app/config/task_node_clean.json") or ""
+            raw = unwrap_file_data(st.read_file(
+                "/data/bin/app/config/task_node_clean.json"))
             cfg = json.loads(raw)
             value = (cfg.get("property_set") or {}).get(
                 "start_clean_from_chg_bat_value")
@@ -1602,10 +1604,7 @@ def run_endurance(ip, mode="sweepOnly", fan_level=4, water_level=0,
             # ★ 先确认推送通道还活着：静默会话上 SendEvent 会"假成功"，
             #   挡位实际没变（用户 2026-11-26：APP 切 1 档后重发 4 档不生效）。
             if not _stream_fresh(st):
-                try:
-                    rebuilt = bool(st.start(ip, paths, preserve=True))
-                except Exception:
-                    rebuilt = False
+                rebuilt = start_preserve(st, ip, paths)
                 ka["since"] = time.time()
                 ka["next_try"] = 0.0
                 log_fn("[推送] 下发前数据流%s" % (

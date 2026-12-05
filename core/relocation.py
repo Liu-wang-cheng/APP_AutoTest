@@ -29,7 +29,6 @@ import json
 import math
 import os
 import re
-import sys
 import time
 from datetime import datetime
 
@@ -47,8 +46,7 @@ _maps_info = maps_info
 _maps_info_path = maps_info_path
 from core.apos.mcu import McuStream
 from core.apos.service import ParamService
-from core.apos.status import (CHARGING_STATUSES, CLEAN_STATUSES,
-                              IDLE_STATUSES,
+from core.apos.status import (CLEAN_STATUSES, IDLE_STATUSES,
                               status_label as _status_label)
 from core.apos.stream import UploadStream
 from core.apos.test_runtime import status as _status
@@ -221,8 +219,9 @@ def room_id_at(map_data, x_mm, y_mm):
 
 
 def _grid_free(grid, meta, x_mm, y_mm, radius_cells=2):
-    """世界坐标(m m)周围 radius 格是否都是自由格(127)。
+    """世界坐标(mm)周围 radius 格是否都可通行。
 
+    地图值: 0=障碍, 127=未知/图外, 1..126=可通行 —— 只有 1..126 算自由。
     占用栅格与分割图分辨率/原点可能不同, 用各自的 meta 换算。
     """
     if not grid or not meta:
@@ -1012,10 +1011,6 @@ def _ssh_get(ip, timeout=20):
     return client
 
 
-_TILT_FILE = "/oem/bin/app/config/global_config.json"
-_TILT_KEY = '"task_start_tilt_detect_threshold":'
-
-
 def _ssh_run(ip, cmd, timeout=20):
     client = _ssh_get(ip, timeout)
     if client is None:
@@ -1080,30 +1075,6 @@ def _read_device_info(st, ip=None):
         except Exception:
             pass
     return {"sn": sn, "firmware": firmware.strip()}
-
-
-def _read_tilt_threshold(ip):
-    """读机器人“启动任务倾斜保护”阈值(度)。"""
-    out = _ssh_run(ip, "grep -o '%s[0-9]*' %s"
-                   % (_TILT_KEY, _TILT_FILE))
-    m = re.search(r":(\d+)", out)
-    return int(m.group(1)) if m else None
-
-
-def _apply_tilt_threshold(ip, value):
-    """改倾斜阈值并重启应用进程(app_sweeper2)使其生效。
-
-    ★ 不能靠重启整机: 开机流程会把配置恢复成应用包原值(实测 15→10)。
-    autopack_manager 会在进程被杀后自动拉起 app_sweeper2。
-    """
-    cmd = ("sed -i 's/%s[0-9]*/%s%d/' %s && "
-           "grep -o '%s[0-9]*' %s && "
-           "kill -9 $(pidof app_sweeper2) 2>/dev/null; true"
-           % (_TILT_KEY, _TILT_KEY, int(value), _TILT_FILE,
-              _TILT_KEY, _TILT_FILE))
-    out = _ssh_run(ip, cmd)
-    m = re.search(r":(\d+)", out)
-    return bool(m and int(m.group(1)) == int(value))
 
 
 def _pack_full_bkmap(ip, path, timeout=20, attempts=3):
@@ -1191,15 +1162,12 @@ def _load_map(st, path, mapid, log):
 def run_relocation_test(ip, count=POINT_COUNT, pose_tol=POSE_TOL_M,
                         nav_timeout=NAV_TIMEOUT_S, nav_retries=NAV_RETRIES,
                         out_dir=None, log_fn=None, stop_event=None,
-                        on_state=None, stream=None, mcu=None, targets=None,
-                        tilt_boost_deg=15, restore_tilt=True):
+                        on_state=None, stream=None, mcu=None, targets=None):
     """执行重定位测试, 返回 (result, base_dir, report_path)。
 
-    tilt_boost_deg: “启动任务倾斜保护”阈值目标(默认 15°)。开测前读取当前值,
-    **只有当前值低于该目标时才改**(已经是 15° 或更高则不动, 也不重启应用);
-    测试正常结束后等机器人真正进入充电/充满/烘干再恢复原值(回充途中的
-    `work_status_base_station` 不算, 避免没充上电就重启应用进程);
-    异常/倾斜报错停止时立即恢复。None 表示不处理。
+    ★ 用户 2026-12-05: 不再修改机器人倾斜阈值。倾斜误报改由人工/IMU
+      静态校准(`/ImuImu/SetImuAdjust`)处理, 避免 kill app_sweeper2
+      耗尽管理器重启配额。
 
     on_state 事件:
       {"kind": "map", "map": {...}, "points": [(x_mm,y_mm), ...]}
@@ -1281,66 +1249,14 @@ def run_relocation_test(ip, count=POINT_COUNT, pose_tol=POSE_TOL_M,
 
     own_stream = stream is None
     st = stream if stream is not None else UploadStream()
-    orig_tilt = None
-    tilt_changed = False
-    if tilt_boost_deg is not None:
-        orig_tilt = _read_tilt_threshold(ip)
-        if orig_tilt is not None and orig_tilt < int(tilt_boost_deg):
-            if _apply_tilt_threshold(ip, tilt_boost_deg):
-                tilt_changed = True
-                _log("[准备] 倾斜保护阈值 %d°→%d°(已重启应用)"
-                     % (orig_tilt, int(tilt_boost_deg)))
-                time.sleep(8)          # 等 app_sweeper2 被自动拉起
-                if not own_stream:
-                    # 应用重启会断掉共享推流会话: 停掉旧句柄并重建
-                    # (设备页服务运行期间已暂停, 不会来抢)
-                    _log("[准备] 应用已重启, 重建共享推流会话…")
-                    try:
-                        st.stop()
-                    except Exception:
-                        pass
-                    restarted = False
-                    for _ in range(20):
-                        try:
-                            if st.start(ip, list(_STREAM_PATHS)):
-                                restarted = True
-                                break
-                        except Exception:
-                            pass
-                        time.sleep(1.5)
-                    if not restarted:
-                        if restore_tilt:
-                            try:
-                                _apply_tilt_threshold(ip, int(orig_tilt))
-                                _log("[收尾] APOS 连接失败, 倾斜阈值已恢复为 %d°"
-                                     % int(orig_tilt))
-                            except Exception:
-                                pass
-                        raise RuntimeError(
-                            "应用重启后 APOS 推流连接失败: %s" % ip)
-            else:
-                _log("[准备] 倾斜阈值修改失败, 按当前值继续")
-        elif orig_tilt is not None:
-            _log("[准备] 倾斜保护阈值已是 %d°(≥%d°), 不修改"
-                 % (orig_tilt, int(tilt_boost_deg)))
-    cur_tilt = orig_tilt
-    if tilt_changed and tilt_boost_deg is not None:
-        cur_tilt = int(tilt_boost_deg)
     if own_stream or not getattr(st, "running", False):
         ok = False
-        for _ in range(20):            # 应用重启后 APOS 需要几秒恢复
+        for _ in range(20):
             if st.start(ip, list(_STREAM_PATHS), auto_restart=own_stream):
                 ok = True
                 break
             time.sleep(1.5)
         if not ok:
-            if tilt_changed and restore_tilt and orig_tilt is not None:
-                try:
-                    if _apply_tilt_threshold(ip, int(orig_tilt)):
-                        _log("[收尾] APOS 连接失败, 倾斜阈值已恢复为 %d°"
-                             % int(orig_tilt))
-                except Exception:
-                    pass
             raise RuntimeError("APOS 推送流连接失败: %s" % ip)
     # 复用设备页的 7809 流, 避免 AP 共存时多一条订阅
     own_mcu = mcu is None
@@ -1354,31 +1270,8 @@ def run_relocation_test(ip, count=POINT_COUNT, pose_tol=POSE_TOL_M,
             mcu = None
     svc = ParamService(None, stream=st, mcu=mcu)
 
-    # 测试开始前清理进行中的任务: 清扫中先结束清扫; 回充中/对桩中先结束
-    # 回充。充电/充满/烘干/集尘/洗拖布视为已上桩完成, 不动(用户 2026-12-04)
-    try:
-        _s0 = nav_read_status(st)
-    except Exception:
-        _s0 = ""
-    if _s0 in CLEAN_STATUSES:
-        _log("[准备] 检测到清扫任务(%s), 先结束清扫"
-             % (_status_label(_s0) or _s0))
-        _stop_clean_idle(st, svc, 20.0, _stopped)
-    elif _s0 in ("work_status_back_charge",
-                 "work_status_back_charge_pause",
-                 "work_status_go_charge",
-                 "work_status_base_station"):
-        _log("[准备] 检测到回充进行中(%s), 先结束回充"
-             % (_status_label(_s0) or _s0))
-        try:
-            st.post_event("/event/task_manager", "stop_find_charger", {})
-        except Exception:
-            pass
-        try:
-            svc.stop_clean()
-        except Exception:
-            pass
-        _wait_idle(st, 20.0, _stopped)
+    # 开测前准备: 电量守卫在前, 任务清理在后(顺序不能反)
+    _prepare_test_start(st, svc, _log, _stopped)
 
     # 重定位测试统一用“仅扫模式”启动清扫(用户 2026-12-01)
     try:
@@ -1578,12 +1471,6 @@ def run_relocation_test(ip, count=POINT_COUNT, pose_tol=POSE_TOL_M,
                 _log("[房间] 房间 %d 连续 3 个点位不可达, 已排除该房间"
                      % rid)
 
-        # 开测前电量守卫(用户 2026-12-04): 机器人正在充电/充满/烘干且
-        # 电量不足 50% 时先等充电; 其他状态不看电量。等待期间用户点停止,
-        # 下面的循环首行会立即退出。
-        wait_ready_before_test(st, svc=svc, min_pct=50.0, log=_log,
-                               stopped=_stopped)
-
         last_log_ts = time.time()
         idx = 0
         while idx < len(points):
@@ -1649,8 +1536,6 @@ def run_relocation_test(ip, count=POINT_COUNT, pose_tol=POSE_TOL_M,
             back_charge = False
             back_charge_locfail = False
             map_rebuilt = False
-            tilt_fail_streak = 0
-            fatal_tilt = False
             fatal_fault = ""
             loc_failed = False
             fault_streak = 0
@@ -1659,10 +1544,6 @@ def run_relocation_test(ip, count=POINT_COUNT, pose_tol=POSE_TOL_M,
             # max(1, ...): nav_retries=0 时循环体不执行, 后面的 `attempt`
             # 会因未赋值而 NameError; 至少跑一次尝试也更符合语义。
             for attempt in range(1, max(1, int(nav_retries)) + 1):
-                # ★ 先初始化 attempt_tilt 再做停止检查: 否则在第一次尝试前
-                #   用户就点了停止时, 循环会被 break 跳过赋值, 循环后的
-                #   `if attempt_tilt` 会抛 UnboundLocalError(表现为"启动失败")。
-                attempt_tilt = False
                 attempt_faults = []
                 fatal_fault = ""
                 if _stopped():
@@ -1682,7 +1563,7 @@ def run_relocation_test(ip, count=POINT_COUNT, pose_tol=POSE_TOL_M,
 
                 def _nav_monitor(status, pose, batch, elapsed):
                     """重定位专有检查: 故障/建图/回充/定位失败/倾斜/不可达."""
-                    nonlocal attempt_tilt, loc_fail_event, failed_nav
+                    nonlocal loc_fail_event, failed_nav
                     nonlocal unreachable, map_rebuilt, back_charge
                     nonlocal back_charge_locfail, fatal_fault, loc_failed
                     nonlocal error_first_ts, error_resume_ts
@@ -1692,7 +1573,6 @@ def run_relocation_test(ip, count=POINT_COUNT, pose_tol=POSE_TOL_M,
                         low = line.lower()
                         if ("error_tilt_do_task" in low
                                 or "请勿倾斜面上启动事件" in line):
-                            attempt_tilt = True
                             if "error_tilt_do_task" not in attempt_faults:
                                 attempt_faults.append("error_tilt_do_task")
                         if any(k in low for k in _FAIL_MARKERS):
@@ -1719,8 +1599,6 @@ def run_relocation_test(ip, count=POINT_COUNT, pose_tol=POSE_TOL_M,
                             attempt_faults.append(ev)
                         if ev in _FATAL_FAULTS:
                             fatal_fault = ev
-                        if "tilt" in ev:
-                            attempt_tilt = True
                         if "location" in ev and ("fail" in ev or "error" in ev):
                             loc_fail_event = True
                     if loc_fail_event:
@@ -1865,30 +1743,6 @@ def run_relocation_test(ip, count=POINT_COUNT, pose_tol=POSE_TOL_M,
                 _log("[点 %d] 导航第 %d 次失败%s"
                      % (idx + 1, attempt,
                         ("：" + failed_nav) if failed_nav else ""))
-                if attempt_tilt:
-                    tilt_fail_streak += 1
-                    if cur_tilt is not None and cur_tilt >= 20:
-                        _log("[倾斜] 阈值 %s° 下仍报倾斜, 停止测试(需人工处理)"
-                             % cur_tilt)
-                        fatal_tilt = True
-                        break
-                    if (cur_tilt is not None and cur_tilt < 20
-                            and tilt_fail_streak >= 2
-                            and attempt < int(nav_retries)):
-                        prev = cur_tilt
-                        if _apply_tilt_threshold(ip, 20):
-                            if orig_tilt is None:
-                                orig_tilt = prev
-                            cur_tilt = 20
-                            tilt_changed = True
-                            _log("[倾斜] 连续两次倾斜报错, 阈值 %d°→20°, "
-                                 "重启应用后重试" % prev)
-                            _restart_stream()
-                            time.sleep(6)
-                        else:
-                            _log("[倾斜] 阈值提升到 20° 失败, 继续当前阈值")
-                else:
-                    tilt_fail_streak = 0
                 if unreachable:
                     # 区域不可达: 不重试同一点, 换其他点位继续, 报告记该点
                     break
@@ -1906,18 +1760,6 @@ def run_relocation_test(ip, count=POINT_COUNT, pose_tol=POSE_TOL_M,
                 row["reason"] = ("故障报错(%s), 需人工处理"
                                  % _faults.EVENT_NAMES.get(fatal_fault,
                                                            fatal_fault))
-                _log("[停止] %s" % row["reason"])
-                _emit({"kind": "point", "index": idx, "row": dict(row)})
-                result["end_reason"] = row["reason"]
-                break
-            if fatal_tilt:
-                row["result"] = "失败"
-                row["reason"] = ("倾斜报错(阈值 %s° 仍触发), 需人工处理"
-                                 % cur_tilt)
-                if row.get("robot_errors"):
-                    from core.apos import faults
-                    row["reason"] += "；机器人报错: " + "、".join(
-                        faults.EVENT_NAMES.get(e, e) for e in row["robot_errors"])
                 _log("[停止] %s" % row["reason"])
                 _emit({"kind": "point", "index": idx, "row": dict(row)})
                 result["end_reason"] = row["reason"]
@@ -2669,26 +2511,6 @@ def run_relocation_test(ip, count=POINT_COUNT, pose_tol=POSE_TOL_M,
         except Exception:
             pass
         try:
-            if tilt_changed and restore_tilt and orig_tilt is not None:
-                # 异常/倾斜报错停止时立即恢复; 正常结束先等机器人真正
-                # 进入充电/烘干(回充途中的「基站任务中」不算, 见
-                # _wait_dock_done 注释)
-                abnormal = (sys.exc_info()[0] is not None
-                            or "倾斜" in str(result.get("end_reason") or "")
-                            or "需人工处理" in str(result.get("end_reason") or ""))
-                if not abnormal:
-                    if not _wait_dock_done(st, timeout=600, log=_log):
-                        _log("[收尾] 等待充电/烘干超时(600s), 当前状态=%s, "
-                             "仍恢复倾斜阈值"
-                             % (_status_label(_status(st)) or "?"))
-                if _apply_tilt_threshold(ip, int(orig_tilt)):
-                    _log("[收尾] 倾斜保护阈值已恢复为 %d°%s"
-                         % (int(orig_tilt), "(异常停止)" if abnormal else ""))
-                else:
-                    _log("[收尾] 倾斜阈值恢复失败")
-        except Exception:
-            pass
-        try:
             if result.get("points"):
                 pts = result["points"]
                 result["passed"] = sum(1 for p in pts if p["result"] == "成功")
@@ -2746,6 +2568,48 @@ def run_relocation_test(ip, count=POINT_COUNT, pose_tol=POSE_TOL_M,
     return result, base, result.get("report_path") or ""
 
 
+def _cleanup_running_tasks(st, svc, log, stopped):
+    """开测前清理残留任务: 清扫中先结束清扫, 回充中/对桩中先结束回充.
+
+    充电/充满/烘干/集尘/洗拖布视为已上桩完成, 不动(用户 2026-12-04)。
+    """
+    try:
+        s0 = nav_read_status(st)
+    except Exception:
+        s0 = ""
+    if s0 in CLEAN_STATUSES:
+        log("[准备] 检测到清扫任务(%s), 先结束清扫"
+            % (_status_label(s0) or s0))
+        _stop_clean_idle(st, svc, 20.0, stopped)
+    elif s0 in ("work_status_back_charge",
+                "work_status_back_charge_pause",
+                "work_status_go_charge",
+                "work_status_base_station"):
+        log("[准备] 检测到回充进行中(%s), 先结束回充"
+            % (_status_label(s0) or s0))
+        try:
+            st.post_event("/event/task_manager", "stop_find_charger", {})
+        except Exception:
+            pass
+        try:
+            svc.stop_clean()
+        except Exception:
+            pass
+        _wait_idle(st, 20.0, stopped)
+
+
+def _prepare_test_start(st, svc, log, stopped):
+    """开测前准备: 先做电量守卫, 再清理残留任务.
+
+    ★ 顺序不能反(2026-12-04 审查): 低电正在回充时若先 stop_find_charger,
+      状态会变 idle, 守卫会按“不在充电/烘干就不看电量”直接放行, 机器人
+      会带着低电量开测。
+    """
+    wait_ready_before_test(st, svc=svc, min_pct=50.0, log=log,
+                           stopped=stopped)
+    _cleanup_running_tasks(st, svc, log, stopped)
+
+
 def _wait_idle(st, timeout, stopped=None, interval=1.0):
     end = time.time() + max(0.0, float(timeout))
     while time.time() < end:
@@ -2769,48 +2633,6 @@ def _wait_charge(st, svc, min_pct=50.0, timeout=4 * 3600,
                           log=log, stopped=stopped, logged_pct=logged_pct)
 
 
-def _wait_dock_done(st, timeout=600.0, log=None):
-    """等机器人真正回到基站(充电中/充满/烘干), 用于安全恢复倾斜阈值。
-
-    ★ 2026-12-01 实测: 回充到站但还没开始充电时, 状态会先出现
-      `work_status_base_station`(基站任务中, 如对桩/集尘), 不能把它当成
-      「已充电」——否则会在机器人没充上电时就 kill app_sweeper2 重启应用。
-    ★ 充电中/充满只要状态连续保持 10 秒即可恢复(用户 2026-12-04);
-      电量比等待开始时上涨 1% 也可提前恢复; 烘干是到站后的终态任务,
-      直接视为可恢复。
-    """
-    end = time.time() + float(timeout)
-    pct0 = _battery_pct(st)
-    charging_since = None
-    last_log = 0.0
-    last_status = object()
-    while time.time() < end:
-        status = _status(st)
-        pct = _battery_pct(st)
-        if status == "work_status_dry_mop":
-            if log:
-                log("[收尾] 机器人已回站烘干, 可恢复倾斜阈值")
-            return True
-        if status in CHARGING_STATUSES:
-            if charging_since is None:
-                charging_since = time.time()
-            rising = (pct is None or pct0 is None
-                      or pct >= float(pct0) + 1.0 or pct >= 99.0)
-            if rising or time.time() - charging_since >= 10.0:
-                if log:
-                    log("[收尾] 机器人已进入充电(%s), 可恢复倾斜阈值"
-                        % (("%.0f%%" % pct) if pct is not None else "电量未知"))
-                return True
-        else:
-            charging_since = None
-        now = time.time()
-        if log and (status != last_status or now - last_log > 30):
-            log("[收尾] 等待充电: 状态=%s 电量=%s"
-                % (status or "?", ("%.0f%%" % pct) if pct is not None else "?"))
-            last_log = now
-            last_status = status
-        time.sleep(5)
-    return False
 
 
 def _stop_clean_idle(st, svc, timeout=30.0, stopped=None):

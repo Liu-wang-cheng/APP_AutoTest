@@ -871,6 +871,8 @@ class RechargeWorker(QThread):
         self._peer = peer
         self._stream = stream
         self._stop = threading.Event()
+        #: 开测前等待充电时被用户停止(不是启动失败, 不要弹错误框)
+        self.stopped_by_user = False
 
     def stop(self):
         self._stop.set()
@@ -893,6 +895,7 @@ class RechargeWorker(QThread):
                 timeout=self._timeout, build_map=self._build_map,
                 log_fn=self.log_line.emit, stop_event=self._stop,
                 on_state=self.state.emit, stream=use_stream, mcu=use_mcu)
+            self.stopped_by_user = (result.get("end_reason") == "用户停止")
             ok = bool(result.get("completed"))
             cases = result.get("cases") or []
             passed = sum(1 for c in cases if c.get("result") == "通过")
@@ -1214,9 +1217,11 @@ class RechargePage(QWidget):
         self.runningChanged.emit(False)
 
     def _on_worker_thread_finished(self):
+        worker = self.worker
         self.worker = None
         if (not getattr(self, "_last_run_ok", True)
-                and not getattr(self, "_last_run_base", "")):
+                and not getattr(self, "_last_run_base", "")
+                and not getattr(worker, "stopped_by_user", False)):
             QMessageBox.critical(
                 self, "回充测试启动失败",
                 getattr(self, "_last_run_message", ""))

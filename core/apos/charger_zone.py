@@ -13,6 +13,8 @@ import json
 import math
 import time
 
+from core.apos.file_data import unwrap_file_data
+
 CFG_FILES = ("/oem/bin/app/config/global_config.json",
              "/oem/bin/app/config/motion_wall_follow_base.json")
 CFG_KEYS = ("trapezoid_front", "trapezoid_back",
@@ -46,7 +48,11 @@ def _read_text(st, ip, path):
     if st is not None:
         try:
             if getattr(st, "running", False):
-                return st.read_file(path, timeout_ms=3000) or ""
+                # read_file 返回 {"/System/FileStrOp": {...}} 信封, 必须解出
+                # FileData, 否则下面 json.loads 永远拿不到 property_set。
+                text = unwrap_file_data(st.read_file(path, timeout_ms=3000))
+                if text:
+                    return text
         except Exception:
             pass
     if ip:
@@ -86,7 +92,8 @@ def charger_zone_params(st=None, ip="", ttl=300.0):
         for key in CFG_KEYS:
             if key in ps and key not in cfg:
                 cfg[key] = ps[key]
-    if ip:
+    if ip and cfg:
+        # 读空不缓存: 否则 5 分钟内所有地图读取都会带着空参数, 禁区不显示
         _CACHE.update(ip=ip, at=now, params=dict(cfg))
     return cfg
 

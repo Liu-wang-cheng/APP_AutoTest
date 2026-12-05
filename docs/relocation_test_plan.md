@@ -11,17 +11,16 @@
 
 ## 测试环境准备（开测自动执行）
 
-- **倾斜保护阈值**：读 `/oem/bin/app/config/global_config.json` 的
-  `task_start_tilt_detect_threshold`。低于 15° 时改为 15° 并重启
-  `app_sweeper2` 进程（`autopack_manager` 自动拉起；**不要重启整机**，
-  整机启动会把配置恢复成应用包原值）。已是 15° 或更高则不修改。
-  测试正常结束、机器人**真正进入充电/充满/烘干**后恢复原值
-  （回充途中出现的 `work_status_base_station`「基站任务中」不算，
-  此时还没充上电，不能重启应用进程；等待 600 秒仍没充上则记录超时后恢复）。
-  因异常/倾斜报错停止测试时立即恢复。
-  同一 点在 15° 下连续两次报 `error_tilt_do_task` → 阈值提到 20° 重启应用后
-  再试；20° 仍报倾斜 → **停止测试**（记录为倾斜失败，需人工处理）。
+- **不修改倾斜阈值**：`task_start_tilt_detect_threshold` /
+  `new_task_start_tilt_detect_threshold` 保持机器人原值，**不要**
+  `kill app_sweeper2`。反复 kill 会耗尽 `autopack_manager` 的
+  `crash_reboot_cnts_left`（默认 5 次），之后应用不再被拉起，任何任务
+  都无法执行。倾斜误报用人工/IMU 静态校准处理：把机器人放到平地静止，
+  发 APOS 事件 `/ImuImu/SetImuAdjust`。
 - **清扫模式**：统一设置 `sweepOnly`（仅扫模式）后再下发清扫任务。
+- **电量守卫**：开测前若机器人正在充电/充满/烘干且电量不足 50%，先等
+  充到 50%；等待在“结束回充”清理之前执行，避免把低电回充停掉后误判为
+  待机直接开测。
 
 ## 二、机器人侧关键结论（实测定稿）
 

@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 
 from core.apos import sdk as sdk_mod
+from core.apos.file_data import unwrap_file_data
 from core.logger import get_logger
 
 log = get_logger()
@@ -358,36 +359,8 @@ class AposClient:
 
     @staticmethod
     def _file_data(text):
-        """从 CppAposSdkReadFile 的返回里取 FileData。
-
-        正常返回: {"/System/FileStrOp":{"FilePath":..., "FileData":"8.2.1.1"}, ...}
-        文件不存在时返回 "{}"；也兼容返回值本身就是纯文本的机型。
-        """
-        text = (text or "").strip()
-        if not text:
-            return ""
-        try:
-            data = json.loads(text)
-        except Exception:
-            # ★ 机器人有时把文件里的换行原样塞进 JSON 字符串(SN 文件末尾就有
-            #   一个 \n), 整段不是合法 JSON —— 用正则把 FileData 抠出来。
-            m = re.search(r'"FileData"\s*:\s*"([^"]*)"', text, re.S)
-            if m:
-                return m.group(1).replace("\\n", "\n").strip()
-            return "" if text.startswith("{") else text
-        if not isinstance(data, dict):
-            return ""
-        op = data.get("/System/FileStrOp")
-        if isinstance(op, str):
-            try:
-                op = json.loads(op)
-            except Exception:
-                op = {}
-        if isinstance(op, dict):
-            value = op.get("FileData")
-        else:
-            value = data.get("FileData")
-        return str(value or "").strip()
+        """从 CppAposSdkReadFile 的返回里取 FileData(公共实现)."""
+        return unwrap_file_data(text)
 
     def log(self):
         if not hasattr(self.lib, "get_log"):

@@ -22,6 +22,7 @@ from core.apos.status import (CHARGING_STATUSES, CLEAN_STATUSES,
 from core.apos.test_runtime import (battery as _battery,
                                     keepalive as _keepalive,
                                     open_test_io,
+                                    start_preserve,
                                     status as _status,
                                     stream_fresh as _stream_fresh)
 from core.driver import BASE_DIR, REPORT_SUBDIRS, test_log_path, unique_path
@@ -388,10 +389,7 @@ def run_loop_clean(ip, combos, clean_battery=30, recharge_battery=20,
     def _rebuild_if_stale():
         if _stream_fresh(st):
             return
-        try:
-            ok = bool(st.start(ip, paths, preserve=True))
-        except Exception:
-            ok = False
+        ok = start_preserve(st, ip, paths)
         ka["since"] = time.time()
         ka["next_try"] = 0.0
         _log("[推送] 数据流%s" % ("已重建" if ok else "不可用"))

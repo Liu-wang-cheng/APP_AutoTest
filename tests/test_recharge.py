@@ -248,9 +248,6 @@ def test_point_geometry_uses_90_as_front():
     assert abs(x - 1.0) < 1e-9 and abs(y - 3.0) < 1e-9
     x, y = recharge.point_xy(base, 0, 1.0)
     assert abs(x - 1.0) < 1e-9 and abs(y - 1.0) < 1e-9
-    h = recharge.orient_heading(base, 90, 0)
-    px, py = recharge.pre_point((2.0, 2.0), h, 0.5)
-    assert abs(px - 1.5) < 1e-9 and abs(py - 2.0) < 1e-9
 
 
 def test_write_recharge_report(tmp_path):
@@ -266,16 +263,6 @@ def test_write_recharge_report(tmp_path):
     wb = load_workbook(path)
     assert wb.sheetnames == ["汇总", "点位明细"]
     assert (tmp_path / "result.json").is_file()
-
-
-def test_heading_error_uses_slam_pose_phi():
-    import math
-    err = recharge._heading_error_deg(
-        {"Result": True, "Phi": 0.0}, math.radians(90))
-    assert abs(err - 90.0) < 1e-6
-    err = recharge._heading_error_deg(
-        {"Result": True, "Phi": math.radians(350)}, math.radians(10))
-    assert abs(err - 20.0) < 1e-6
 
 
 def test_wait_explore_map_waits_for_build_then_return(monkeypatch):
@@ -497,3 +484,85 @@ def test_recharge_page_updates_row_on_worker_state():
     assert page.table.item(0, 4).text() == "通过"
     assert page.map_view._current is None
     page.deleteLater()
+
+
+def _upload_env(monkeypatch, ids, evict=False):
+    monkeypatch.setattr(recharge, "_stop_clean_idle", lambda *a, **k: True)
+    monkeypatch.setattr(recharge, "_wait_idle", lambda *a, **k: True)
+    monkeypatch.setattr(recharge, "invalidate_shared_map", lambda: None)
+    monkeypatch.setattr(recharge.time, "sleep", lambda *_: None)
+    monkeypatch.setattr(recharge, "_delete_current_map",
+                        lambda *a, **k: True)
+    seq = iter(ids)
+    monkeypatch.setattr(recharge, "active_map_id",
+                        lambda st: next(seq, "0"))
+    seen = {"evict": 0}
+
+    def fake_evict(*a, **k):
+        seen["evict"] += 1
+        return evict
+
+    monkeypatch.setattr(recharge, "evict_oldest_map", fake_evict)
+    return seen
+
+
+class _EventSt:
+    def __init__(self):
+        self.events = []
+
+    def post_event(self, topic, event, payload=None):
+        self.events.append((topic, event, payload or {}))
+        return 0
+
+
+def test_upload_dedicated_map_ignores_zero_map_id(monkeypatch):
+    """删除后固件把 mapID 置成 "0" 不能当成上传成功(2026-12-04 审查)."""
+    _upload_env(monkeypatch, ["old", "0", "0", "123"])
+    mid = recharge.upload_dedicated_map(_EventSt(), object(), lambda _m: None)
+    assert mid == "123"
+
+
+def test_upload_dedicated_map_fails_when_map_stays_zero(monkeypatch):
+    seen = _upload_env(monkeypatch, ["old"] + ["0"] * 50, evict=False)
+    logs = []
+    mid = recharge.upload_dedicated_map(_EventSt(), object(), logs.append)
+    assert mid == ""
+    assert seen["evict"] == 1
+    assert any("失败" in line for line in logs)
+
+
+def test_recharge_worker_marks_user_stopped(monkeypatch):
+    """开测前等充电时用户点停止 → 不是启动失败, 要标记出来."""
+    import gui.recharge_page as rp
+
+    def fake_run(ip, **kwargs):
+        return ({"completed": False, "end_reason": "用户停止",
+                 "cases": []}, "", "")
+
+    monkeypatch.setattr(rp, "run_recharge_test", fake_run)
+    worker = rp.RechargeWorker("1.2.3.4")
+    got = {}
+    worker.finished_run.connect(
+        lambda ok, msg, base: got.update(ok=ok, msg=msg, base=base))
+    worker.run()
+    assert worker.stopped_by_user is True
+    assert got["ok"] is False and got["base"] == ""
+
+
+def test_recharge_page_no_critical_on_user_stop(monkeypatch):
+    from PySide6.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+    import gui.recharge_page as rp
+    page = rp.RechargePage(device=None)
+    calls = []
+    monkeypatch.setattr(rp.QMessageBox, "critical",
+                        staticmethod(lambda *a, **k: calls.append(a)))
+    worker = rp.RechargeWorker("1.2.3.4")
+    worker.stopped_by_user = True
+    page.worker = worker
+    page._last_run_ok = False
+    page._last_run_base = ""
+    page._last_run_message = "完成 0 个点位，通过 0；未完成: 用户停止"
+    page._on_worker_thread_finished()
+    assert calls == [], "用户停止不应弹“回充测试启动失败”"
