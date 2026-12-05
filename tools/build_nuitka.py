@@ -115,6 +115,8 @@ def build_nuitka():
         ("config/config.example.yaml", "config/config.example.yaml"),
         ("config/fault_events/seed_mappings.json",
          "config/fault_events/seed_mappings.json"),
+        ("assets/recharge/recharge_dedicated.bkmap",
+         "assets/recharge/recharge_dedicated.bkmap"),
         ("VERSION", "VERSION"),
         ("CHANGELOG.md", "CHANGELOG.md"),
         ("README.md", "README.md"),

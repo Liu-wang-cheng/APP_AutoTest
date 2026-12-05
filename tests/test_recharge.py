@@ -281,10 +281,16 @@ def test_wait_explore_map_waits_for_build_then_return(monkeypatch):
 def test_ensure_dedicated_map_reuses_existing(monkeypatch):
     monkeypatch.setattr(recharge, "ensure_base_for_build",
                         lambda *a, **k: True)
-    monkeypatch.setattr(recharge, "dedicated_map_exists", lambda ip: True)
+    monkeypatch.setattr(recharge, "_asset_sha256", lambda: "same")
+    monkeypatch.setattr(recharge, "dedicated_map_status",
+                        lambda ip: {"exists": True, "valid": True,
+                                    "sha": "same", "size": 10})
     monkeypatch.setattr(recharge, "build_dedicated_map",
                         lambda *a, **k: (_ for _ in ()).throw(
                             AssertionError("已有专用图不应再建图")))
+    monkeypatch.setattr(recharge, "upload_dedicated_asset",
+                        lambda *a, **k: (_ for _ in ()).throw(
+                            AssertionError("同 SHA 不应上传")))
     logs = []
     assert recharge.ensure_dedicated_map(
         FakeStream(), object(), "1.2.3.4", logs.append) \
@@ -298,7 +304,12 @@ def test_ensure_dedicated_map_exports_current_map(monkeypatch):
                             "bkmapPath": "/userdata/store/maps/7/map/7.bkmap"}])
     monkeypatch.setattr(recharge, "ensure_base_for_build",
                         lambda *a, **k: True)
-    monkeypatch.setattr(recharge, "dedicated_map_exists", lambda ip: False)
+    monkeypatch.setattr(recharge, "_asset_sha256", lambda: "x")
+    monkeypatch.setattr(recharge, "dedicated_map_status",
+                        lambda ip: {"exists": False, "valid": False,
+                                    "sha": "", "size": 0})
+    monkeypatch.setattr(recharge, "upload_dedicated_asset",
+                        lambda ip, log: False)
     seen = {}
 
     def fake_pack(ip, log, st=None, mapid=None):
@@ -566,3 +577,129 @@ def test_recharge_page_no_critical_on_user_stop(monkeypatch):
     page._last_run_message = "完成 0 个点位，通过 0；未完成: 用户停止"
     page._on_worker_thread_finished()
     assert calls == [], "用户停止不应弹“回充测试启动失败”"
+
+
+def test_dedicated_asset_is_valid_bkmap():
+    """随工具携带的回充专用图必须是完整可解的 bkmap."""
+    import io
+    import tarfile
+    with open(recharge.DEDICATED_ASSET, "rb") as f:
+        data = f.read()
+    tf = tarfile.open(fileobj=io.BytesIO(data), mode="r:gz")
+    names = tf.getnames()
+    root = [n for n in names if n.endswith("map_record.json")][0].rsplit("/", 1)[0]
+    meta = json.loads(tf.extractfile(root + "/map_record.json").read())
+    assert meta["map_id"] == 1796282026
+    assert meta["width"] == 74 and meta["height"] == 101
+    assert tf.extractfile(root + "/map_record.map").read()
+
+
+def _map_status(exists=True, valid=True, sha="", size=1):
+    return {"exists": exists, "valid": valid, "sha": sha, "size": size}
+
+
+def test_dedicated_map_status_parses_ssh_result(monkeypatch):
+    monkeypatch.setattr(
+        recharge, "_ssh_output",
+        lambda ip, cmd, timeout=20: "SIZE=11560\nSHA=%s\nMAGIC=1f8b\n" % ("a" * 64))
+    s = recharge.dedicated_map_status("1.2.3.4")
+    assert s["exists"] and s["valid"] and s["size"] == 11560
+    assert s["sha"] == "a" * 64
+    monkeypatch.setattr(recharge, "_ssh_output", lambda *a, **k: "NO\n")
+    assert not recharge.dedicated_map_status("1.2.3.4")["exists"]
+    monkeypatch.setattr(recharge, "_ssh_output", lambda *a, **k: None)
+    assert not recharge.dedicated_map_status("1.2.3.4")["exists"]
+
+
+def test_ensure_dedicated_map_uploads_bundled_asset(monkeypatch):
+    """机器人没有专用图时, 优先上传随工具携带的那张."""
+    calls = []
+    monkeypatch.setattr(recharge, "_asset_sha256", lambda: "new")
+    monkeypatch.setattr(recharge, "dedicated_map_status",
+                        lambda ip: _map_status(False, False))
+    monkeypatch.setattr(recharge, "ensure_base_for_build",
+                        lambda *a, **k: True)
+    monkeypatch.setattr(recharge, "upload_dedicated_asset",
+                        lambda ip, log: (calls.append("upload"), True)[1])
+    monkeypatch.setattr(recharge, "pack_dedicated_backup",
+                        lambda *a, **k: calls.append("export") or "x")
+    monkeypatch.setattr(recharge, "build_dedicated_map",
+                        lambda *a, **k: calls.append("build") or "x")
+    logs = []
+    got = recharge.ensure_dedicated_map(object(), object(), "1.2.3.4",
+                                        logs.append)
+    assert got == recharge.DEDICATED_BKMP
+    assert calls == ["upload"]
+    assert any("随工具" in line for line in logs)
+
+
+def test_ensure_dedicated_map_replaces_different_map_after_backup(monkeypatch):
+    calls = []
+    monkeypatch.setattr(recharge, "_asset_sha256", lambda: "new")
+    monkeypatch.setattr(recharge, "dedicated_map_status",
+                        lambda ip: _map_status(True, True, "old", 10))
+    monkeypatch.setattr(recharge, "ensure_base_for_build",
+                        lambda *a, **k: True)
+    monkeypatch.setattr(recharge, "backup_dedicated_map",
+                        lambda ip, log: (calls.append("backup"), True)[1])
+    monkeypatch.setattr(recharge, "upload_dedicated_asset",
+                        lambda ip, log: (calls.append("upload"), True)[1])
+    logs = []
+    got = recharge.ensure_dedicated_map(object(), object(), "1.2.3.4",
+                                        logs.append)
+    assert got == recharge.DEDICATED_BKMP
+    assert calls == ["backup", "upload"]
+
+
+def test_ensure_dedicated_map_keeps_existing_when_same_sha(monkeypatch):
+    monkeypatch.setattr(recharge, "_asset_sha256", lambda: "same")
+    monkeypatch.setattr(recharge, "dedicated_map_status",
+                        lambda ip: _map_status(True, True, "same", 10))
+
+    def boom(*a, **k):
+        raise AssertionError("同 SHA 不应备份/上传")
+
+    monkeypatch.setattr(recharge, "backup_dedicated_map", boom)
+    monkeypatch.setattr(recharge, "upload_dedicated_asset", boom)
+    monkeypatch.setattr(recharge, "ensure_base_for_build",
+                        lambda *a, **k: True)
+    got = recharge.ensure_dedicated_map(object(), object(), "1.2.3.4",
+                                        lambda _m: None)
+    assert got == recharge.DEDICATED_BKMP
+
+
+def test_ensure_dedicated_map_keeps_existing_when_backup_fails(monkeypatch):
+    monkeypatch.setattr(recharge, "_asset_sha256", lambda: "new")
+    monkeypatch.setattr(recharge, "dedicated_map_status",
+                        lambda ip: _map_status(True, True, "old", 10))
+    monkeypatch.setattr(recharge, "ensure_base_for_build",
+                        lambda *a, **k: True)
+    monkeypatch.setattr(recharge, "backup_dedicated_map",
+                        lambda ip, log: False)
+
+    def boom(*a, **k):
+        raise AssertionError("备份失败时不能覆盖")
+
+    monkeypatch.setattr(recharge, "upload_dedicated_asset", boom)
+    got = recharge.ensure_dedicated_map(object(), object(), "1.2.3.4",
+                                        lambda _m: None)
+    assert got == recharge.DEDICATED_BKMP
+
+
+def test_ensure_dedicated_map_falls_back_when_asset_upload_fails(monkeypatch):
+    monkeypatch.setattr(recharge, "_asset_sha256", lambda: "new")
+    monkeypatch.setattr(recharge, "dedicated_map_status",
+                        lambda ip: _map_status(False, False))
+    monkeypatch.setattr(recharge, "ensure_base_for_build",
+                        lambda *a, **k: True)
+    monkeypatch.setattr(recharge, "upload_dedicated_asset",
+                        lambda ip, log: False)
+    monkeypatch.setattr(recharge, "active_map_id", lambda st: "7")
+    monkeypatch.setattr(recharge, "ensure_map_saved", lambda *a, **k: "")
+    monkeypatch.setattr(recharge, "pack_dedicated_backup",
+                        lambda *a, **k: "/data/dedicated.bkmap")
+    logs = []
+    got = recharge.ensure_dedicated_map(object(), object(), "1.2.3.4",
+                                        logs.append)
+    assert got == "/data/dedicated.bkmap"
+    assert any("从当前设备地图导出" in line for line in logs)

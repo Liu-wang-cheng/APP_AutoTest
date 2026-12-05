@@ -36,6 +36,8 @@ log = get_logger()
 _SEED_FILES = (
     ("config/locators.yaml", "config/locators.yaml"),
     ("config/config.example.yaml", "config/config.example.yaml"),
+    ("assets/recharge/recharge_dedicated.bkmap",
+     "assets/recharge/recharge_dedicated.bkmap"),
 )
 #: 默认用户数据的**目录**(逐文件"缺才补"): 用例与模板随包带一套默认的,
 #: 本地没有的文件解压出来当默认值, 本地已有的**绝不覆盖** —— 更新/重装都

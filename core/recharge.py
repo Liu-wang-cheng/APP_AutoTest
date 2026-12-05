@@ -12,6 +12,7 @@
 
 这里只依赖 APOS 推送 + 7809 调试流; 导航用已验证的 move_target 事件。
 """
+import hashlib
 import json
 import math
 from collections import deque
@@ -96,6 +97,11 @@ log = get_logger()
 #: 回充专用图备份 —— 放在地图库之外, 删当前图时不会被一起清掉
 DEDICATED_DIR = "/userdata/autotest"
 DEDICATED_BKMP = DEDICATED_DIR + "/recharge_dedicated.bkmap"
+DEDICATED_BAK = DEDICATED_BKMP + ".bak"
+#: 随工具携带的默认专用图(10.21 导出, map_id=1796282026);
+#: 目标机没有专用图时先上传这张, 上传失败才回退到从当前地图导出/建图。
+DEDICATED_ASSET = os.path.join(BASE_DIR, "assets", "recharge",
+                               "recharge_dedicated.bkmap")
 #: 建图的就绪状态: 必须真正进入充电/充满/烘干, base_station 只是过渡态
 BASE_STATUSES = frozenset({
     "work_status_charging", "work_status_full_charging",
@@ -460,8 +466,116 @@ def upload_dedicated_map(st, svc, log, stopped=None):
     return ""
 
 
+def _ssh_output(ip, cmd, timeout=20):
+    """执行一条 SSH 命令并返回 stdout; 失败返回 None."""
+    client = _ssh_get(ip, timeout)
+    if client is None:
+        return None
+    try:
+        _in, out, _err = client.exec_command(cmd, timeout=timeout)
+        text = out.read().decode("utf-8", "replace")
+        if out.channel.recv_exit_status() != 0:
+            return None
+        return text
+    except Exception:
+        _ssh_close()
+        return None
+
+
+def dedicated_map_status(ip):
+    """查机器人上的专用图: 是否存在/是否合法(gzip bkmap)/sha256/大小.
+
+    SSH 不可用时一律按"不存在"处理(调用方会尝试上传随工具图)。
+    """
+    cmd = ("f=%s; if [ ! -f \"$f\" ]; then echo NO; exit 0; fi; "
+           "echo SIZE=$(wc -c < \"$f\"); "
+           "echo SHA=$(sha256sum \"$f\" 2>/dev/null | awk '{print $1}'); "
+           "echo MAGIC=$(head -c 2 \"$f\" | od -An -tx1 | tr -d ' \\n')"
+           % DEDICATED_BKMP)
+    text = _ssh_output(ip, cmd)
+    if text is None or text.strip().startswith("NO"):
+        return {"exists": False, "valid": False, "sha": "", "size": 0}
+    info = {}
+    for line in text.splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            info[key.strip()] = value.strip()
+    size_text = info.get("SIZE", "")
+    size = int(size_text) if size_text.isdigit() else 0
+    sha = info.get("SHA", "").strip().lower()
+    magic = info.get("MAGIC", "").replace(" ", "").lower()
+    valid = size > 0 and magic.startswith("1f8b") and len(sha) == 64
+    return {"exists": True, "valid": valid, "sha": sha, "size": size}
+
+
 def dedicated_map_exists(ip):
-    return _ssh_ok(ip, "test -s %s" % DEDICATED_BKMP)
+    return dedicated_map_status(ip)["exists"]
+
+
+def _asset_sha256():
+    """随工具携带的专用图 SHA256; 读不到返回空串."""
+    try:
+        with open(DEDICATED_ASSET, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return ""
+
+
+def backup_dedicated_map(ip, log):
+    """覆盖前把现有专用图备份为 .bak; 返回是否备份成功."""
+    if _ssh_ok(ip, "cp -f %s %s && test -s %s"
+               % (DEDICATED_BKMP, DEDICATED_BAK, DEDICATED_BAK)):
+        log("[地图] 已备份现有专用图: %s" % DEDICATED_BAK)
+        return True
+    log("[地图] 备份现有专用图失败: %s" % DEDICATED_BAK)
+    return False
+
+
+def upload_dedicated_asset(ip, log):
+    """把随工具携带的回充专用图上传到机器人(仅在目标机没有专用图时调用)."""
+    if not os.path.isfile(DEDICATED_ASSET):
+        log("[地图] 工具未携带回充专用图")
+        return False
+    try:
+        with open(DEDICATED_ASSET, "rb") as f:
+            data = f.read()
+    except OSError as e:
+        log("[地图] 读取随工具专用图失败: %s" % e)
+        return False
+    if not data:
+        return False
+    want = hashlib.sha256(data).hexdigest()
+    client = _ssh_get(ip)
+    if client is None:
+        log("[地图] SSH 不可用, 无法上传随工具专用图")
+        return False
+    try:
+        stdin, stdout, stderr = client.exec_command(
+            "mkdir -p %s && cat > %s"
+            % (DEDICATED_DIR, DEDICATED_BKMP), timeout=30)
+        stdin.write(data)
+        stdin.channel.shutdown_write()
+        rc = stdout.channel.recv_exit_status()
+        err = stderr.read().decode("utf-8", "replace").strip()
+        if rc != 0:
+            log("[地图] 上传随工具专用图失败: %s" % (err or rc))
+            return False
+        _i, out, _e = client.exec_command(
+            "sha256sum %s" % DEDICATED_BKMP, timeout=10)
+        got = out.read().decode("utf-8", "replace").split()
+        if not got or got[0].lower() != want:
+            log("[地图] 随工具专用图 SHA256 校验失败: %s != %s"
+                % (got[0] if got else "?", want))
+            return False
+        return True
+    except Exception as e:
+        log("[地图] 上传随工具专用图异常: %s" % e)
+        return False
+    finally:
+        try:
+            client.close()
+        except Exception:
+            pass
 
 
 def ensure_dedicated_map(st, svc, ip, log, stopped=None, mcu=None):
@@ -474,8 +588,25 @@ def ensure_dedicated_map(st, svc, ip, log, stopped=None, mcu=None):
     if not ensure_base_for_build(st, svc, log, stopped=stopped):
         log("[地图] 机器人未回基站, 无法准备回充专用图")
         return ""
-    if dedicated_map_exists(ip):
+    status = dedicated_map_status(ip)
+    want = _asset_sha256()
+    if (status["exists"] and status["valid"]
+            and (not want or status["sha"] == want)):
         log("[地图] 使用已有回充专用图: %s" % DEDICATED_BKMP)
+        return DEDICATED_BKMP
+    if status["exists"]:
+        why = "损坏或格式不符" if not status["valid"] else "与随工具图不一致"
+        log("[地图] 现有专用图%s, 准备替换为随工具图" % why)
+        if not backup_dedicated_map(ip, log):
+            log("[地图] 备份失败, 不覆盖现有专用图")
+            if status["valid"]:
+                log("[地图] 继续使用现有专用图")
+                return DEDICATED_BKMP
+        elif upload_dedicated_asset(ip, log):
+            log("[地图] 已用随工具图替换: %s" % DEDICATED_BKMP)
+            return DEDICATED_BKMP
+    elif upload_dedicated_asset(ip, log):
+        log("[地图] 已上传随工具回充专用图: %s" % DEDICATED_BKMP)
         return DEDICATED_BKMP
     log("[地图] 未找到回充专用图, 从当前设备地图导出…")
     mapid = str(active_map_id(st) or "")
